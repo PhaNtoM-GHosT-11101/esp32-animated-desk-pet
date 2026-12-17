@@ -2,6 +2,9 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <time.h>
+#include <sys/time.h>
 #include <math.h>
 
 // -------- OLED SCREEN --------
@@ -24,6 +27,11 @@ const int  IR_DETECTED      = LOW;    // Change to HIGH if your IR sensor trigge
 const int  LDR_DARK_STATE   = HIGH;   // Change to LOW if your LDR sleeps in light & wakes in dark
 const bool RGB_COMMON_ANODE = false;  // Change to true if your RGB module's 4th pin is + (3.3V)
 
+// Optional Wi-Fi for automatic Internet NTP Clock sync (leave "" to use offline clock!)
+const char* WIFI_SSID     = "";
+const char* WIFI_PASS     = "";
+const long  GMT_OFFSET_SEC = 19800;   // +05:30 IST (change for your timezone if using Wi-Fi)
+
 // -------- PERSISTENT STORAGE --------
 Preferences prefs;
 bool prefsDirty = false;
@@ -34,6 +42,7 @@ enum AppMode {
   MODE_PET = 0,
   MODE_MATRIX,
   MODE_GAME,
+  MODE_CLOCK,
   MODE_STATS,
   MODE_COUNT
 };
@@ -48,6 +57,13 @@ int petXP      = 0;
 float hunger   = 90.0f;  // 0 = starving, 100 = full
 float energy   = 95.0f;  // 0 = exhausted, 100 = rested
 
+// -------- CLOCK STATE --------
+int clockFace = 0;          // 0 = Big Digital, 1 = Pet + Clock, 2 = Analog Watch
+int clockEditField = 0;     // 0 = Normal, 1 = Edit Hour, 2 = Edit Minute
+bool clockUse24H = false;
+unsigned long clockFlashUntil = 0;
+bool wifiSyncStarted = false;
+
 // -------- NON-BLOCKING SOUND & SYNTH ENGINE --------
 struct Note {
   uint16_t freq;
@@ -61,18 +77,17 @@ const Note MEL_PARTY[]    = {{1047, 65}, {1319, 65}, {1568, 65}, {2093, 90}, {15
 const Note MEL_LEVELUP[]  = {{784, 65}, {988, 65}, {1175, 65}, {1568, 85}, {1976, 180}};
 const Note MEL_SWAG[]     = {{330, 80}, {330, 80}, {392, 80}, {440, 140}, {392, 110}};
 const Note MEL_WINK[]     = {{1319, 45}, {1760, 75}};
+const Note MEL_CHIME[]    = {{1047, 80}, {1568, 160}};
 const Note MEL_GAMEOVER[] = {{494, 95}, {440, 95}, {392, 95}, {262, 240}};
 
 enum SoundKind { SND_NONE, SND_MELODY, SND_SWEEP, SND_DROID };
 SoundKind sndKind = SND_NONE;
 
-// Melody playback state
 const Note* curMel = nullptr;
 int curMelLen = 0, curMelIdx = 0;
 bool melInGap = false;
 unsigned long sndTimerMs = 0;
 
-// Frequency sweep / Wall-E droid chatter state
 float sweepFreq = 0, sweepStep = 0;
 int sweepStepsLeft = 0;
 uint16_t sweepStepMs = 15;
@@ -176,6 +191,70 @@ void setRainbowRGB(uint8_t hue, uint8_t bright) {
   }
 }
 
+// -------- CLOCK TIME HELPERS --------
+void initClockFromCompileTime() {
+  const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  char mStr[4] = { __DATE__[0], __DATE__[1], __DATE__[2], '\0' };
+  const char* found = strstr(months, mStr);
+  int mon  = found ? (int)((found - months) / 3) : 0;
+  int day  = atoi(__DATE__ + 4);
+  int year = atoi(__DATE__ + 7);
+  int hh   = atoi(__TIME__);
+  int mm   = atoi(__TIME__ + 3);
+  int ss   = atoi(__TIME__ + 6) + 12; // ~12s offset for compile & flash upload
+
+  struct tm t = {0};
+  t.tm_year = year - 1900;
+  t.tm_mon  = mon;
+  t.tm_mday = day;
+  t.tm_hour = hh;
+  t.tm_min  = mm;
+  t.tm_sec  = ss;
+  time_t epoch = mktime(&t);
+  struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+}
+
+void setClockHMS(int hh, int mm, int ss) {
+  time_t nowSec = time(nullptr);
+  struct tm ti;
+  localtime_r(&nowSec, &ti);
+  ti.tm_hour = constrain(hh, 0, 23);
+  ti.tm_min  = constrain(mm, 0, 59);
+  ti.tm_sec  = constrain(ss, 0, 59);
+  time_t epoch = mktime(&ti);
+  struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+}
+
+void adjustClockStep(int addHours, int addMins) {
+  time_t nowSec = time(nullptr);
+  struct tm ti;
+  localtime_r(&nowSec, &ti);
+  ti.tm_hour = (ti.tm_hour + addHours) % 24;
+  ti.tm_min  = (ti.tm_min + addMins) % 60;
+  if (addMins != 0) ti.tm_sec = 0;
+  time_t epoch = mktime(&ti);
+  struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+}
+
+void processSerialCommands() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  // Accept T=HH:MM or T=HH:MM:SS
+  if (cmd.startsWith("T=") || cmd.startsWith("t=")) {
+    int hh = 0, mm = 0, ss = 0;
+    int parsed = sscanf(cmd.c_str() + 2, "%d:%d:%d", &hh, &mm, &ss);
+    if (parsed >= 2) {
+      setClockHMS(hh, mm, ss);
+      Serial.printf("Clock set to %02d:%02d:%02d\n", hh, mm, ss);
+      startMelody(MEL_CHIME, 2);
+    }
+  }
+}
+
 // -------- PET ANIMATION & INTERACTION STATE --------
 enum IdleTrick {
   TRICK_NONE = 0,
@@ -200,25 +279,21 @@ unsigned long partyUntil      = 0;
 unsigned long levelUpUntil    = 0;
 unsigned long swagUntil       = 0;
 unsigned long swagStartMs     = 0;
-unsigned long purrStartMs     = 0;
 bool isPurring                = false;
 unsigned long heartPulseUntil = 0;
 unsigned long lastPetMs       = 0;
 unsigned long lastStatTickMs  = 0;
 unsigned long lastPrintMs     = 0;
 
-// IR edge tracking
 bool irWasActive = false;
 unsigned long irActiveSince = 0;
 
-// Button state machine (Short / Double / Long press)
 bool btnWasDown = false;
 bool btnLongHandled = false;
 unsigned long btnDownMs = 0;
 unsigned long lastTapUpMs = 0;
 bool pendingSingleTap = false;
 
-// Smooth idle eye motion
 float curLookX = 0, targetLookX = 0;
 float curLookY = 0, targetLookY = 0;
 unsigned long nextLookMs  = 0;
@@ -226,7 +301,6 @@ unsigned long nextBlinkMs = 2000;
 unsigned long blinkEndMs  = 0;
 int doubleBlinkPending    = 0;
 
-// Idle tricks
 IdleTrick curTrick = TRICK_NONE;
 unsigned long trickStartMs = 0;
 unsigned long trickEndMs   = 0;
@@ -241,7 +315,7 @@ int matrixLen[MATRIX_COLS];
 bool shockActive = false;
 unsigned long shockStartMs = 0;
 
-// -------- STARFIELD PARTICLES (For Party / Level Up) --------
+// -------- STARFIELD PARTICLES --------
 struct Star { float x, y, vx, vy; };
 const int NUM_STARS = 18;
 Star stars[NUM_STARS];
@@ -260,7 +334,7 @@ float playerVy = 0.0f;
 bool playerOnGround = true;
 struct Obstacle {
   float x;
-  int type; // 0 = ground spike, 1 = tall spike, 2 = flying drone
+  int type;
   bool passed;
   bool active;
 };
@@ -363,14 +437,13 @@ void drawSleepEye(int cx, int cy) {
 
 void drawSadPuppyEye(int cx, int cy, bool leftSide) {
   display.fillRoundRect(cx - 13, cy - 10, 26, 22, 7, SSD1306_WHITE);
-  // Slanted sad brow cutout
   if (leftSide) {
     display.fillTriangle(cx - 14, cy - 12, cx + 14, cy - 12, cx - 14, cy - 2, SSD1306_BLACK);
   } else {
     display.fillTriangle(cx - 14, cy - 12, cx + 14, cy - 12, cx + 14, cy - 2, SSD1306_BLACK);
   }
   display.fillCircle(cx, cy + 3, 4, SSD1306_BLACK);
-  display.fillCircle(cx - 1, cy + 2, 1, SSD1306_WHITE); // eye shine
+  display.fillCircle(cx - 1, cy + 2, 1, SSD1306_WHITE);
 }
 
 void drawBlushCheeks() {
@@ -402,15 +475,11 @@ void drawCuteMouth(int cx, int cy, bool openChomp) {
 }
 
 void drawSunglasses(int yTop, int gleamOffset) {
-  // Bridge & arms
   display.fillRect(16, yTop + 3, 96, 4, SSD1306_WHITE);
-  // Left & Right thick lenses
   display.fillRoundRect(22, yTop, 36, 20, 4, SSD1306_WHITE);
   display.fillRoundRect(70, yTop, 36, 20, 4, SSD1306_WHITE);
-  // Inner dark tint
   display.fillRoundRect(25, yTop + 3, 30, 14, 2, SSD1306_BLACK);
   display.fillRoundRect(73, yTop + 3, 30, 14, 2, SSD1306_BLACK);
-  // Animated diagonal white shine sweep across lenses!
   if (gleamOffset >= 0 && gleamOffset < 36) {
     int gx1 = 26 + gleamOffset;
     if (gx1 < 54) display.drawLine(gx1, yTop + 15, gx1 + 5, yTop + 4, SSD1306_WHITE);
@@ -489,7 +558,8 @@ void renderModeBanner(unsigned long now) {
   if (currentMode == MODE_PET)    display.print("1. ROBO PET");
   if (currentMode == MODE_MATRIX) display.print("2. CYBER MATRIX");
   if (currentMode == MODE_GAME)   display.print("3. ROBO DODGER!");
-  if (currentMode == MODE_STATS)  display.print("4. PET STATUS");
+  if (currentMode == MODE_CLOCK)  display.print("4. ROBO CLOCK");
+  if (currentMode == MODE_STATS)  display.print("5. PET STATUS");
 }
 
 void renderLevelUpScene(unsigned long now) {
@@ -517,14 +587,13 @@ void renderSwagScene(unsigned long now) {
   if (glassesY > 30) glassesY = 30;
   int gleam = (glassesY == 30) ? (int)(((el - 224) / 14) % 45) : -1;
   drawSunglasses(glassesY, gleam);
-  // Smirk
   display.drawLine(56, 56, 66, 56, SSD1306_WHITE);
   display.drawLine(66, 56, 72, 53, SSD1306_WHITE);
 }
 
 void renderPurrScene(unsigned long now) {
   uint8_t pulse = 130 + (uint8_t)(sin(now * 0.018) * 110.0);
-  setRGB(pulse, 45, 25); // Cozy purr coral glow
+  setRGB(pulse, 45, 25);
   if (!oledReady) return;
   drawTopBar("PURRRRR.. ♥", now);
   int vibX = ((now / 45) % 2) ? 1 : -1;
@@ -532,7 +601,6 @@ void renderPurrScene(unsigned long now) {
   drawHappyEye(88 + vibX, 41);
   drawBlushCheeks();
   drawCuteMouth(64, 53, false);
-  // Floating big hearts
   for (int i = 0; i < 4; i++) {
     int hx = 10 + i * 32;
     int hy = 57 - (((now / 26) + i * 11) % 37);
@@ -639,7 +707,6 @@ void renderSleepScene(unsigned long now) {
 }
 
 void triggerNextSwagOrTrick() {
-  // Cycle cool show-off tricks on double-tap!
   nextSwagCycle = (nextSwagCycle + 1) % 4;
   if (nextSwagCycle == 0) {
     swagStartMs = millis();
@@ -748,7 +815,6 @@ void renderIdleOrTrick(unsigned long now) {
     int sweepX = (int)(sin((now - trickStartMs) * 0.014) * 20.0);
     drawNormalEye(40, 34, 24, 14, false);
     drawNormalEye(88, 34, 24, 14, false);
-    // Laser beams shooting downward!
     for (int t = -1; t <= 1; t++) {
       display.drawLine(40 + t, 40, 40 + sweepX + t, 63, SSD1306_WHITE);
       display.drawLine(88 + t, 40, 88 + sweepX + t, 63, SSD1306_WHITE);
@@ -771,7 +837,6 @@ void renderIdleOrTrick(unsigned long now) {
     return;
   }
 
-  // Hungry puppy face if hunger drops low!
   if (hunger < 25.0f) {
     drawTopBar("FEED ME! :(", now);
     int shake = ((now / 200) % 2) ? 1 : 0;
@@ -779,11 +844,10 @@ void renderIdleOrTrick(unsigned long now) {
     drawSadPuppyEye(88 + shake, 39, false);
     display.drawLine(58, 56, 64, 53, SSD1306_WHITE);
     display.drawLine(64, 53, 70, 56, SSD1306_WHITE);
-    setRGB(255, 90, 0); // Warm hungry orange
+    setRGB(255, 90, 0);
     return;
   }
 
-  // Default smooth idle looking + natural double-blinking
   char titleBuf[18];
   snprintf(titleBuf, sizeof(titleBuf), "ROBO PET L%d", petLevel);
   drawTopBar(titleBuf, now);
@@ -827,7 +891,6 @@ void renderMatrixMode(unsigned long now) {
   setRainbowRGB((now / 15) & 255, 190);
   if (!oledReady) return;
 
-  // Top bar in yellow zone
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(3, 4);
@@ -836,7 +899,6 @@ void renderMatrixMode(unsigned long now) {
   display.print("WAVE=PING");
   display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
 
-  // Digital rain columns
   for (int c = 0; c < MATRIX_COLS; c++) {
     matrixY[c] += matrixSpeed[c];
     if (matrixY[c] - matrixLen[c] * 6 > 64) {
@@ -858,13 +920,11 @@ void renderMatrixMode(unsigned long now) {
     }
   }
 
-  // Mini cyber equalizer bars at bottom-left
   for (int b = 0; b < 8; b++) {
     int bh = 4 + (int)((sin(now * 0.012 + b * 0.9) + 1.0) * 6.0);
     display.fillRect(4 + b * 4, 63 - bh, 2, bh, SSD1306_WHITE);
   }
 
-  // Expanding IR shockwave ripple!
   if (shockActive) {
     unsigned long el = now - shockStartMs;
     int r = (int)(el / 10);
@@ -880,7 +940,6 @@ void renderMatrixMode(unsigned long now) {
 
 // -------- MODE 3: ROBO DODGER MINI ARCADE GAME --------
 void renderGameMode(unsigned long now) {
-  // Top HUD
   if (oledReady) {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
@@ -908,7 +967,6 @@ void renderGameMode(unsigned long now) {
     return;
   }
 
-  // Physics update
   if (!playerOnGround) {
     playerY += playerVy;
     playerVy += 0.42f;
@@ -921,7 +979,6 @@ void renderGameMode(unsigned long now) {
 
   float speed = 2.5f + min(3.2f, gameScore * 0.12f);
 
-  // Spawn obstacles
   if (now >= nextSpawnMs) {
     for (int i = 0; i < MAX_OBS; i++) {
       if (!obs[i].active) {
@@ -932,7 +989,6 @@ void renderGameMode(unsigned long now) {
     }
   }
 
-  // Move obstacles & check collisions
   int px = 16, py = (int)playerY;
   for (int i = 0; i < MAX_OBS; i++) {
     if (!obs[i].active) continue;
@@ -943,7 +999,6 @@ void renderGameMode(unsigned long now) {
     int ow = (obs[i].type == 2) ? 10 : 7;
     int oh = (obs[i].type == 2) ? 6  : (60 - oy);
 
-    // Hitbox check (slightly forgiving for fun!)
     if (px + 10 > ox + 1 && px + 2 < ox + ow - 1 &&
         py + 11 > oy + 1 && py + 1 < oy + oh - 1) {
       gameOver = true;
@@ -970,7 +1025,6 @@ void renderGameMode(unsigned long now) {
 
   if (!oledReady) return;
 
-  // Scrolling ground & background stars
   display.drawLine(0, 60, 127, 60, SSD1306_WHITE);
   int scroll = (int)(now / 35) % 16;
   for (int gx = -scroll; gx < 128; gx += 16) {
@@ -982,12 +1036,10 @@ void renderGameMode(unsigned long now) {
     display.drawPixel(sx, sy, SSD1306_WHITE);
   }
 
-  // Draw obstacles
   for (int i = 0; i < MAX_OBS; i++) {
     if (!obs[i].active) continue;
     int ox = (int)obs[i].x;
     if (obs[i].type == 2) {
-      // Flying UFO drone
       display.fillRoundRect(ox, 36, 10, 5, 2, SSD1306_WHITE);
       display.fillRect(ox + 3, 34, 4, 2, SSD1306_WHITE);
     } else {
@@ -996,7 +1048,6 @@ void renderGameMode(unsigned long now) {
     }
   }
 
-  // Draw cute mini Robo Runner at (px, py)
   display.fillRoundRect(px, py, 12, 10, 2, SSD1306_WHITE);
   display.fillRect(px + 3, py + 3, 2, 3, SSD1306_BLACK);
   display.fillRect(px + 8, py + 3, 2, 3, SSD1306_BLACK);
@@ -1007,7 +1058,148 @@ void renderGameMode(unsigned long now) {
   }
 }
 
-// -------- MODE 4: PET STATUS & GUIDE SCREEN --------
+// -------- MODE 4: ROBO DESK CLOCK (3 FACES + NIGHT MODE + SET TIME) --------
+void renderClockMode(unsigned long now) {
+  // Subtle ambient clock glow (dims automatically in dark room!)
+  if (now < clockFlashUntil) {
+    setRGB(255, 210, 120);
+  } else if (isSleeping) {
+    setRGB(0, 0, 14); // Soft bedside nightlight
+  } else {
+    int breath = 35 + (int)((sin(now * 0.002) + 1.0) * 40.0);
+    setRGB(0, breath, breath + 60);
+  }
+
+  if (!oledReady) return;
+
+  time_t nowSec = time(nullptr);
+  struct tm ti;
+  localtime_r(&nowSec, &ti);
+
+  int rawH = ti.tm_hour;
+  int dispH = rawH;
+  const char* ampm = (rawH >= 12) ? "PM" : "AM";
+  if (!clockUse24H) {
+    dispH = rawH % 12;
+    if (dispH == 0) dispH = 12;
+  }
+
+  char dateBuf[16];
+  strftime(dateBuf, sizeof(dateBuf), "%a %b %d", &ti);
+  for (int i = 0; dateBuf[i]; i++) dateBuf[i] = toupper(dateBuf[i]);
+
+  // Top yellow bar
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(3, 4);
+  if (clockEditField == 1)      display.print("SET HOUR (+1)");
+  else if (clockEditField == 2) display.print("SET MIN  (+1)");
+  else                          display.print(dateBuf);
+
+  display.setCursor(86, 4);
+  if (clockEditField != 0)      display.print("2x=NEXT");
+  else if (clockUse24H)         display.print("24H CLK");
+  else                          display.print("12H CLK");
+  display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
+
+  bool blinkOn = ((now / 500) % 2) == 0;
+  bool hideHr  = (clockEditField == 1 && !blinkOn);
+  bool hideMin = (clockEditField == 2 && !blinkOn);
+
+  char hStr[4], mStr[4], sStr[4];
+  snprintf(hStr, sizeof(hStr), "%02d", dispH);
+  snprintf(mStr, sizeof(mStr), "%02d", ti.tm_min);
+  snprintf(sStr, sizeof(sStr), "%02d", ti.tm_sec);
+
+  if (clockFace == 0) {
+    // FACE 1: Big Cyber Digital Desk Clock
+    display.setTextSize(3);
+    display.setCursor(5, 24);
+    display.print(hideHr ? "  " : hStr);
+    display.print((clockEditField == 0 && !blinkOn) ? " " : ":");
+    display.print(hideMin ? "  " : mStr);
+
+    // AM/PM + Seconds on right
+    display.setTextSize(1);
+    display.setCursor(102, 21);
+    display.print(clockUse24H ? "24H" : ampm);
+    display.setTextSize(2);
+    display.setCursor(100, 32);
+    display.print(sStr);
+
+    // Seconds progress bar at bottom
+    display.drawRect(4, 55, 120, 6, SSD1306_WHITE);
+    int barW = (ti.tm_sec * 116) / 59;
+    display.fillRect(6, 57, barW, 2, SSD1306_WHITE);
+  }
+  else if (clockFace == 1) {
+    // FACE 2: Cute Mini Robo Pet + Digital Clock
+    display.drawRoundRect(3, 19, 44, 41, 6, SSD1306_WHITE);
+    bool petBlink = ((now % 3200) < 140);
+    int lookX = (int)(sin(now * 0.0018) * 3.0);
+    if (isSleeping) {
+      display.drawLine(10, 36, 18, 36, SSD1306_WHITE);
+      display.drawLine(30, 36, 38, 36, SSD1306_WHITE);
+    } else {
+      drawNormalEye(16 + lookX, 35, 10, 13, petBlink);
+      drawNormalEye(34 + lookX, 35, 10, 13, petBlink);
+    }
+    drawCuteMouth(25, 51, false);
+
+    display.setTextSize(2);
+    display.setCursor(54, 23);
+    display.print(hideHr ? "  " : hStr);
+    display.print((clockEditField == 0 && !blinkOn) ? " " : ":");
+    display.print(hideMin ? "  " : mStr);
+
+    display.setTextSize(1);
+    display.setCursor(56, 44);
+    display.print(":");
+    display.print(sStr);
+    display.print(" ");
+    if (!clockUse24H) display.print(ampm);
+
+    display.drawRect(54, 55, 70, 5, SSD1306_WHITE);
+    display.fillRect(56, 57, (ti.tm_sec * 66) / 59, 1, SSD1306_WHITE);
+  }
+  else {
+    // FACE 3: Analog Watch Dial + Digital Readout
+    const int cx = 31, cy = 39, r = 21;
+    display.drawCircle(cx, cy, r, SSD1306_WHITE);
+    display.fillCircle(cx, cy, 2, SSD1306_WHITE);
+    for (int i = 0; i < 12; i++) {
+      float a = (i * 30.0f - 90.0f) * 0.0174533f;
+      int x1 = cx + (int)(cos(a) * (r - 3));
+      int y1 = cy + (int)(sin(a) * (r - 3));
+      int x2 = cx + (int)(cos(a) * r);
+      int y2 = cy + (int)(sin(a) * r);
+      display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+    }
+
+    float hAng = (((rawH % 12) + ti.tm_min / 60.0f) * 30.0f - 90.0f) * 0.0174533f;
+    float mAng = ((ti.tm_min + ti.tm_sec / 60.0f) * 6.0f - 90.0f) * 0.0174533f;
+    float sAng = (ti.tm_sec * 6.0f - 90.0f) * 0.0174533f;
+
+    display.drawLine(cx, cy, cx + (int)(cos(hAng) * 10), cy + (int)(sin(hAng) * 10), SSD1306_WHITE);
+    display.drawLine(cx, cy, cx + (int)(cos(mAng) * 15), cy + (int)(sin(mAng) * 15), SSD1306_WHITE);
+    display.drawLine(cx, cy, cx + (int)(cos(sAng) * 17), cy + (int)(sin(sAng) * 17), SSD1306_WHITE);
+
+    display.setTextSize(2);
+    display.setCursor(60, 23);
+    display.print(hideHr ? "  " : hStr);
+    display.print(":");
+    display.print(hideMin ? "  " : mStr);
+
+    display.setTextSize(1);
+    display.setCursor(62, 44);
+    display.print(":"); display.print(sStr);
+    if (!clockUse24H) { display.print(" "); display.print(ampm); }
+    display.setCursor(62, 54);
+    display.print("Tap=Face");
+  }
+}
+
+// -------- MODE 5: PET STATUS & GUIDE SCREEN --------
 void renderStatsMode(unsigned long now) {
   setRGB(120, 40, 255);
   if (!oledReady) return;
@@ -1019,13 +1211,11 @@ void renderStatsMode(unsigned long now) {
   display.print("LV:"); display.print(petLevel);
   display.print("  BEST:"); display.print(highScore);
 
-  // Hunger bar
   display.setCursor(4, 31);
   display.print("FOOD");
   display.drawRect(34, 31, 88, 7, SSD1306_WHITE);
   display.fillRect(36, 33, (int)((hunger / 100.0f) * 84.0f), 3, SSD1306_WHITE);
 
-  // Energy bar
   display.setCursor(4, 42);
   display.print("ENGY");
   display.drawRect(34, 42, 88, 7, SSD1306_WHITE);
@@ -1041,7 +1231,11 @@ void switchMode(unsigned long now) {
   modeBannerUntil = now + 1100;
   curTrick = TRICK_NONE;
   isPurring = false;
-  if (currentMode == MODE_GAME) resetGame();
+  clockEditField = 0;
+  if (currentMode == MODE_GAME) {
+    isSleeping = false;
+    resetGame();
+  }
   startSweep(650, 1400, 6, 14);
 }
 
@@ -1064,6 +1258,17 @@ void handleSingleTap(unsigned long now) {
     shockActive = true;
     shockStartMs = now;
     startSweep(1500, 350, 10, 15);
+  } else if (currentMode == MODE_CLOCK) {
+    if (clockEditField == 1) {
+      adjustClockStep(1, 0);
+      startSweep(900, 1100, 2, 12);
+    } else if (clockEditField == 2) {
+      adjustClockStep(0, 1);
+      startSweep(1100, 1300, 2, 12);
+    } else {
+      clockFace = (clockFace + 1) % 3;
+      startSweep(800, 1250, 3, 12);
+    }
   } else if (currentMode == MODE_STATS) {
     startDroidChat(5);
   }
@@ -1073,6 +1278,9 @@ void handleDoubleTap(unsigned long now) {
   if (currentMode == MODE_PET) {
     curTrick = TRICK_NONE;
     triggerNextSwagOrTrick();
+  } else if (currentMode == MODE_CLOCK) {
+    clockEditField = (clockEditField + 1) % 3;
+    startMelody(MEL_WINK, 2);
   } else {
     handleSingleTap(now);
   }
@@ -1082,7 +1290,7 @@ void updateButton(unsigned long now) {
   bool down = (digitalRead(BTN_PIN) == LOW);
 
   if (down && !btnWasDown) {
-    if (now - btnDownMs > 30) { // debounce press
+    if (now - btnDownMs > 30) {
       btnWasDown = true;
       btnDownMs = now;
       btnLongHandled = false;
@@ -1120,7 +1328,7 @@ void updateButton(unsigned long now) {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== ESP32 Animated Desk Pet PRO ===");
+  Serial.println("\n=== ESP32 Animated Desk Pet PRO + Clock ===");
 
   pinMode(IR_PIN, INPUT);
   pinMode(LDR_PIN, INPUT);
@@ -1129,14 +1337,19 @@ void setup() {
   ledcAttach(BUZZER_PIN, 2000, 8);
   ledcWriteTone(BUZZER_PIN, 0);
 
-  // Load saved stats from flash
+  initClockFromCompileTime();
+  if (strlen(WIFI_SSID) > 0) {
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    configTime(GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+    wifiSyncStarted = true;
+  }
+
   prefs.begin("deskpet", false);
   loveCount = prefs.getInt("love", 0);
   highScore = prefs.getInt("best", 0);
   petLevel  = prefs.getInt("lvl", 1);
   petXP     = prefs.getInt("xp", 0);
 
-  // Init Matrix rain
   for (int c = 0; c < MATRIX_COLS; c++) {
     matrixY[c] = random(16, 60);
     matrixSpeed[c] = random(1, 4);
@@ -1165,6 +1378,7 @@ void loop() {
   unsigned long now = millis();
   updateSound(now);
   updateButton(now);
+  processSerialCommands();
 
   // 1. Slowly update Hunger & Energy every second
   if (now - lastStatTickMs >= 1000) {
@@ -1177,7 +1391,7 @@ void loop() {
     }
   }
 
-  // 2. Check 3-pin LDR module (Skip sleeping while playing Arcade Game!)
+  // 2. Check 3-pin LDR module (Skip sleeping in Game Mode)
   bool darkNow = (digitalRead(LDR_PIN) == LDR_DARK_STATE);
   if (darkNow != lastDarkSample) {
     lastDarkSample = darkNow;
@@ -1187,15 +1401,17 @@ void loop() {
     if (!isSleeping && darkNow) {
       isSleeping = true;
       curTrick = TRICK_NONE;
-      startMelody(MEL_SLEEP, 3);
+      if (currentMode != MODE_CLOCK) startMelody(MEL_SLEEP, 3);
     } else if (isSleeping && !darkNow) {
       isSleeping = false;
-      wakeUntil = now + 1100;
-      startMelody(MEL_WAKE, 3);
+      if (currentMode != MODE_CLOCK) {
+        wakeUntil = now + 1100;
+        startMelody(MEL_WAKE, 3);
+      }
     }
   }
 
-  // 3. Check IR Sensor (Wave OR Hold for Purr Cuddle!)
+  // 3. Check IR Sensor
   bool irNow = (digitalRead(IR_PIN) == IR_DETECTED);
   if (irNow && !irWasActive) {
     irWasActive = true;
@@ -1206,6 +1422,11 @@ void loop() {
       shockActive = true;
       shockStartMs = now;
       startSweep(1500, 350, 10, 15);
+    } else if (currentMode == MODE_CLOCK) {
+      // Wave hand in Clock Mode -> toggle 12H/24H + chime + brief nightlight flash!
+      clockUse24H = !clockUse24H;
+      clockFlashUntil = now + 1200;
+      startMelody(MEL_CHIME, 2);
     } else if (currentMode == MODE_PET && now - lastPetMs > 1600) {
       lastPetMs = now;
       grantLove(1);
@@ -1223,13 +1444,8 @@ void loop() {
     }
   } else if (irNow && irWasActive) {
     if (currentMode == MODE_PET && !isSleeping && (now - irActiveSince > 900)) {
-      if (!isPurring) {
-        isPurring = true;
-        purrStartMs = now;
-      }
-      if (sndKind == SND_NONE) {
-        startSweep(140, 220, 6, 20); // Gentle purr rumble!
-      }
+      if (!isPurring) isPurring = true;
+      if (sndKind == SND_NONE) startSweep(140, 220, 6, 20);
     }
   } else if (!irNow && irWasActive) {
     irWasActive = false;
@@ -1241,11 +1457,14 @@ void loop() {
   // 4. Print live status every second
   if (now - lastPrintMs > 1000) {
     lastPrintMs = now;
-    Serial.print("OLED: ");       Serial.print(oledReady ? "OK" : "NOT_FOUND");
-    Serial.print(" | LDR(DO): "); Serial.print(digitalRead(LDR_PIN));
-    Serial.print(" | IR: ");      Serial.print(digitalRead(IR_PIN));
-    Serial.print(" | BTN: ");     Serial.print(digitalRead(BTN_PIN));
-    Serial.print(" | Mode: ");    Serial.println((int)currentMode);
+    time_t tNow = time(nullptr);
+    struct tm ti;
+    localtime_r(&tNow, &ti);
+    Serial.printf("OLED: %s | Time: %02d:%02d:%02d | LDR: %d | IR: %d | BTN: %d | Mode: %d\n",
+                  oledReady ? "OK" : "NOT_FOUND",
+                  ti.tm_hour, ti.tm_min, ti.tm_sec,
+                  digitalRead(LDR_PIN), digitalRead(IR_PIN),
+                  digitalRead(BTN_PIN), (int)currentMode);
   }
 
   // 5. Render current frame
@@ -1258,10 +1477,11 @@ void loop() {
     else renderMatrixMode(now);
   } else if (currentMode == MODE_GAME) {
     renderGameMode(now);
+  } else if (currentMode == MODE_CLOCK) {
+    renderClockMode(now);
   } else if (currentMode == MODE_STATS) {
     renderStatsMode(now);
   } else {
-    // MODE_PET priority order
     if (now < levelUpUntil) {
       renderLevelUpScene(now);
     } else if (now < partyUntil) {
