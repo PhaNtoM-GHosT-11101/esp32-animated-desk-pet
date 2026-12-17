@@ -6,10 +6,17 @@ An interactive desk robot companion built with an ESP32 starter kit, featuring a
 
 ## Features
 
-- **Idle Mode:** Animated blinking eyes that glance around, paired with a calm cyan RGB glow.
-- **Petting (IR Obstacle Sensor):** Wave your hand in front of the IR sensor to trigger happy `^ ^` eyes, a cheerful chirp, a pink RGB glow, and `+1` on the heart counter (`♥`).
-- **Treat Mode (Push Button):** Press the button for `YUM! TREAT!` (`> <` eyes), a 4-note celebratory jingle, and rainbow RGB flashing.
-- **Sleep Mode (3-Pin LDR Sensor):** Cover the light sensor or turn off room lights to hear a sleepy sigh, switch to `SLEEPY.. Z` closed eyes, and dim the RGB LED to a soft nightlight blue. Uncover to wake it back up with `GOOD MORNING!`.
+- **Boot-Up Wake Animation:** Eyes smoothly open while playing a non-blocking wake chime.
+- **Smooth Idle Mode & 5 Spontaneous Tricks:** Smoothly eased eye glances and natural double-blinks, plus spontaneous personality tricks every few seconds:
+  - **Wink** (`;)` with chirp)
+  - **Heart Eyes** (`<3` beating pixel hearts + blush + pink pulse)
+  - **Curious Scan** (narrow scanning visor eyes)
+  - **Woozy / Dizzy** (`@ @` orbiting eyeballs)
+  - **Mid-Day Yawn** (squinting eyes + expanding/shrinking yawn mouth)
+- **Petting (IR Obstacle Sensor):** Wave your hand in front of the IR sensor to trigger bouncing `^ ^` eyes, blushing cheeks, 3 floating mini hearts, a warm pink RGB pulse, and a cheerful chirp.
+- **Treat Mode (Push Button):** Press the button for a 2-stage treat animation (excited sparkle eyes → chomping `> <` mouth + sparkles), smooth rainbow RGB sweep, and a celebratory jingle.
+- **Every-5-Hearts Party Mode:** Every 5th heart (`5, 10, 15...`) triggers a `PARTY!! :D` celebration with bouncing star/happy eyes, confetti, fast rainbow RGB, and a 6-note fanfare!
+- **Sleep Mode (3-Pin LDR Sensor):** Cover the light sensor or turn off room lights to hear a sleepy sigh, switch to gently breathing `SLEEPY.. Zzz` eyes with floating `z / Z` letters, and dim the RGB LED to a soft breathing nightlight. Uncover to wake up with surprised `GOOD MORNING!` eyes.
 - **Auto I2C Detection:** Automatically checks both `0x3C` and `0x3D` for the 0.96" SSD1306 OLED and logs live sensor states over Serial (`115200` baud).
 
 ## Hardware Needed
