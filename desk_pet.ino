@@ -40,6 +40,7 @@ unsigned long lastSaveMs = 0;
 // -------- MODES & PET STATS --------
 enum AppMode {
   MODE_PET = 0,
+  MODE_SCANNER,
   MODE_MATRIX,
   MODE_GAME,
   MODE_CLOCK,
@@ -315,6 +316,17 @@ int matrixLen[MATRIX_COLS];
 bool shockActive = false;
 unsigned long shockStartMs = 0;
 
+// -------- IR SCANNER / RADAR / SCOPE STATE --------
+int scanSubMode = 0;              // 0 = Radar, 1 = Live Scope, 2 = Tripwire Alarm
+bool scanMute = false;
+int scanHits = 0;
+unsigned long scanLastDurMs = 0;
+bool scanAlarmActive = false;
+unsigned long scanAlarmUntil = 0;
+const int SCOPE_LEN = 120;
+uint8_t scopeHist[SCOPE_LEN];
+float scanAngle = 0.0f;
+
 // -------- STARFIELD PARTICLES --------
 struct Star { float x, y, vx, vy; };
 const int NUM_STARS = 18;
@@ -555,11 +567,12 @@ void renderModeBanner(unsigned long now) {
   display.setCursor(32, 21);
   display.print("SWITCHED TO:");
   display.setCursor(20, 36);
-  if (currentMode == MODE_PET)    display.print("1. ROBO PET");
-  if (currentMode == MODE_MATRIX) display.print("2. CYBER MATRIX");
-  if (currentMode == MODE_GAME)   display.print("3. ROBO DODGER!");
-  if (currentMode == MODE_CLOCK)  display.print("4. ROBO CLOCK");
-  if (currentMode == MODE_STATS)  display.print("5. PET STATUS");
+  if (currentMode == MODE_PET)     display.print("1. ROBO PET");
+  if (currentMode == MODE_SCANNER) display.print("2. IR SCANNER");
+  if (currentMode == MODE_MATRIX)  display.print("3. CYBER MATRIX");
+  if (currentMode == MODE_GAME)    display.print("4. ROBO DODGER!");
+  if (currentMode == MODE_CLOCK)   display.print("5. ROBO CLOCK");
+  if (currentMode == MODE_STATS)   display.print("6. PET STATUS");
 }
 
 void renderLevelUpScene(unsigned long now) {
@@ -886,7 +899,138 @@ void renderIdleOrTrick(unsigned long now) {
   setRGB(0, 180, 255);
 }
 
-// -------- MODE 2: CYBER MATRIX + SPECTRUM DESK SHOW --------
+// -------- MODE 2: IR SENSOR SCANNER (RADAR + SCOPE + TRIPWIRE) --------
+void renderScannerMode(unsigned long now) {
+  int rawIr = digitalRead(IR_PIN);
+  bool detected = (rawIr == IR_DETECTED);
+
+  // Shift oscilloscope history every frame
+  for (int i = 0; i < SCOPE_LEN - 1; i++) {
+    scopeHist[i] = scopeHist[i + 1];
+  }
+  scopeHist[SCOPE_LEN - 1] = detected ? 1 : 0;
+
+  if (scanAlarmActive && now >= scanAlarmUntil && !detected) {
+    scanAlarmActive = false;
+  }
+
+  // RGB feedback
+  if (scanSubMode == 2 && scanAlarmActive) {
+    if ((now / 110) % 2 == 0) setRGB(255, 0, 0);
+    else setRGB(0, 40, 255);
+  } else if (detected) {
+    setRGB(255, 45, 0);
+  } else {
+    setRGB(0, 180, 75);
+  }
+
+  if (!oledReady) return;
+
+  // Top yellow header
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(3, 4);
+  if (scanSubMode == 0)      display.print("IR RADAR");
+  else if (scanSubMode == 1) display.print("IR SCOPE");
+  else                       display.print("TRIPWIRE");
+
+  display.setCursor(62, 4);
+  display.print("D19:");
+  display.print(rawIr);
+  display.print(scanMute ? " MUTE" : " SFX");
+  display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
+
+  if (scanSubMode == 0) {
+    // VIEW 1: Sweeping Radar + Detailed Telemetry
+    const int cx = 29, cy = 39, r = 21;
+    display.drawCircle(cx, cy, r, SSD1306_WHITE);
+    display.drawCircle(cx, cy, 11, SSD1306_WHITE);
+    display.drawLine(cx - r, cy, cx + r, cy, SSD1306_WHITE);
+    display.drawLine(cx, cy - r, cx, cy + r, SSD1306_WHITE);
+
+    scanAngle += 0.14f;
+    int bx = cx + (int)(cos(scanAngle) * (r - 1));
+    int by = cy + (int)(sin(scanAngle) * (r - 1));
+    display.drawLine(cx, cy, bx, by, SSD1306_WHITE);
+
+    if (detected) {
+      int pulseR = 3 + ((now / 120) % 3);
+      display.fillCircle(cx + 7, cy - 6, pulseR, SSD1306_WHITE);
+      display.drawRect(cx + 1, cy - 12, 13, 13, SSD1306_WHITE);
+    }
+
+    display.setCursor(55, 19);
+    display.print(detected ? "OBJ: DETECT!" : "OBJ: CLEAR");
+
+    display.setCursor(55, 30);
+    display.print("PIN: ");
+    display.print(rawIr ? "HIGH(1)" : "LOW(0)");
+
+    float secVal = detected ? ((now - irActiveSince) / 1000.0f) : (scanLastDurMs / 1000.0f);
+    display.setCursor(55, 41);
+    display.print(detected ? "HOLD:" : "LAST:");
+    display.print(secVal, 1);
+    display.print("s");
+
+    display.setCursor(55, 52);
+    display.print("HITS:");
+    display.print(scanHits);
+    display.print(" Tap>");
+  }
+  else if (scanSubMode == 1) {
+    // VIEW 2: Live Scrolling Digital Waveform Oscilloscope
+    const int yHigh = 24;
+    const int yLow  = 46;
+    display.drawLine(4, yHigh, 6, yHigh, SSD1306_WHITE);
+    display.drawLine(4, yLow, 6, yLow, SSD1306_WHITE);
+
+    for (int i = 1; i < SCOPE_LEN; i++) {
+      int x0 = 4 + (i - 1);
+      int x1 = 4 + i;
+      int y0 = scopeHist[i - 1] ? yHigh : yLow;
+      int y1 = scopeHist[i] ? yHigh : yLow;
+      display.drawLine(x0, y0, x1, y0, SSD1306_WHITE);
+      if (y0 != y1) display.drawLine(x1, y0, x1, y1, SSD1306_WHITE);
+    }
+
+    display.setCursor(4, 53);
+    display.print(detected ? "DETECTED!  " : "CLEAR      ");
+    display.setCursor(78, 53);
+    display.print("HITS:");
+    display.print(scanHits);
+  }
+  else {
+    // VIEW 3: Security Tripwire Guard
+    if (scanAlarmActive) {
+      if ((now / 150) % 2 == 0) {
+        display.fillRoundRect(6, 20, 116, 24, 5, SSD1306_WHITE);
+        display.setTextColor(SSD1306_BLACK);
+      } else {
+        display.drawRoundRect(6, 20, 116, 24, 5, SSD1306_WHITE);
+        display.setTextColor(SSD1306_WHITE);
+      }
+      display.setTextSize(2);
+      display.setCursor(16, 25);
+      display.print("INTRUDER!");
+      display.setTextColor(SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setCursor(8, 51);
+      display.print("Hits:"); display.print(scanHits);
+      display.print("  2xTap=Reset");
+    } else {
+      int lineY = 20 + (int)((sin(now * 0.005) + 1.0) * 14.0);
+      display.drawRect(6, 19, 116, 31, SSD1306_WHITE);
+      display.drawLine(8, lineY, 119, lineY, SSD1306_WHITE);
+      display.setCursor(18, 31);
+      display.print("ARMED - GUARDING");
+      display.setCursor(8, 54);
+      display.print("Hits:"); display.print(scanHits);
+      display.print("  2xTap=Mute");
+    }
+  }
+}
+
+// -------- MODE 3: CYBER MATRIX + SPECTRUM DESK SHOW --------
 void renderMatrixMode(unsigned long now) {
   setRainbowRGB((now / 15) & 255, 190);
   if (!oledReady) return;
@@ -1236,6 +1380,10 @@ void switchMode(unsigned long now) {
     isSleeping = false;
     resetGame();
   }
+  if (currentMode == MODE_SCANNER) {
+    isSleeping = false;
+    scanAlarmActive = false;
+  }
   startSweep(650, 1400, 6, 14);
 }
 
@@ -1254,6 +1402,9 @@ void handleSingleTap(unsigned long now) {
       treatUntil = now + 1800;
       startMelody(MEL_TREAT, 4);
     }
+  } else if (currentMode == MODE_SCANNER) {
+    scanSubMode = (scanSubMode + 1) % 3;
+    startSweep(800, 1250, 3, 12);
   } else if (currentMode == MODE_MATRIX) {
     shockActive = true;
     shockStartMs = now;
@@ -1278,6 +1429,17 @@ void handleDoubleTap(unsigned long now) {
   if (currentMode == MODE_PET) {
     curTrick = TRICK_NONE;
     triggerNextSwagOrTrick();
+  } else if (currentMode == MODE_SCANNER) {
+    if (scanAlarmActive) {
+      scanAlarmActive = false;
+      scanHits = 0;
+      stopSound();
+    } else {
+      scanHits = 0;
+      scanMute = !scanMute;
+      stopSound();
+      if (!scanMute) startMelody(MEL_WINK, 2);
+    }
   } else if (currentMode == MODE_CLOCK) {
     clockEditField = (clockEditField + 1) % 3;
     startMelody(MEL_WINK, 2);
@@ -1397,7 +1559,7 @@ void loop() {
     lastDarkSample = darkNow;
     darkChangeMs = now;
   }
-  if (currentMode != MODE_GAME && now - darkChangeMs > 250) {
+  if (currentMode != MODE_GAME && currentMode != MODE_SCANNER && now - darkChangeMs > 250) {
     if (!isSleeping && darkNow) {
       isSleeping = true;
       curTrick = TRICK_NONE;
@@ -1418,6 +1580,15 @@ void loop() {
     irActiveSince = now;
     if (currentMode == MODE_GAME && now >= modeBannerUntil) {
       triggerJump();
+    } else if (currentMode == MODE_SCANNER) {
+      scanHits++;
+      if (scanSubMode == 2) {
+        scanAlarmActive = true;
+        scanAlarmUntil = now + 4500;
+        if (!scanMute) startSweep(750, 1850, 12, 22);
+      } else if (!scanMute) {
+        startSweep(950, 1750, 4, 14);
+      }
     } else if (currentMode == MODE_MATRIX) {
       shockActive = true;
       shockStartMs = now;
@@ -1446,8 +1617,13 @@ void loop() {
     if (currentMode == MODE_PET && !isSleeping && (now - irActiveSince > 900)) {
       if (!isPurring) isPurring = true;
       if (sndKind == SND_NONE) startSweep(140, 220, 6, 20);
+    } else if (currentMode == MODE_SCANNER && scanSubMode == 2 && scanAlarmActive && !scanMute && sndKind == SND_NONE) {
+      startSweep(750, 1850, 10, 20);
     }
   } else if (!irNow && irWasActive) {
+    if (currentMode == MODE_SCANNER) {
+      scanLastDurMs = now - irActiveSince;
+    }
     irWasActive = false;
     isPurring = false;
   }
@@ -1472,6 +1648,8 @@ void loop() {
 
   if (now < modeBannerUntil) {
     renderModeBanner(now);
+  } else if (currentMode == MODE_SCANNER) {
+    renderScannerMode(now);
   } else if (currentMode == MODE_MATRIX) {
     if (isSleeping) renderSleepScene(now);
     else renderMatrixMode(now);
