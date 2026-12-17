@@ -6,38 +6,38 @@ An interactive desk robot companion built with an ESP32 starter kit, featuring a
 
 ## Controls
 
-| Action | In **1. Robo Pet** | In **2. IR Scanner** | In **3. LDR Light Lab** | In **4. Cyber Matrix** | In **5. Robo Dodger** | In **6. Robo Clock** | In **7. Focus Timer** | In **8. Wi-Fi & Sign** |
+| Action | In **1. Robo Pet** | In **2. IR Scanner** | In **3. LDR Light Lab** | In **4. Cyber Matrix** | In **5. Robo Dodger** | In **6. Robo Clock** | In **7. Focus Timer** | In **8. Wi-Fi & Weather** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Short Press Button** | Feed Treat (`YUM! TREAT!`) | Switch View (`Radar` / `Scope` / `Tripwire`) | Switch View (`Sun/Moon` / `Scope` / `Smart Lamp`) | Trigger Shockwave Ping | **Jump** / Retry | Switch Clock Face *(or `+1` when editing)* | **Start / Pause** | Switch View (`Desk Sign` ↔ `Pet Status`) |
-| **Double-Tap Button** | Cycle Show-Off Tricks (*Shades*, *Lasers*, *Love*, *Droid*) | Disarm Alarm / Reset Hits / Toggle Mute | Cycle Lamp Color or Reset Flips + Mute | Trigger Shockwave Ping | **Jump** | Set Time (`SET HOUR` → `SET MIN` → Done) | **Reset & Cycle (`25m` / `5m` / `Stopwatch`)** | Toggle View |
-| **Wave Hand (IR Sensor)** | Pet (`HAPPY! ^ ^` + Droid Chirp) | Radar Lock, Scope Spike & Alarm | Cycle Lamp Color / Toggle Mute | Trigger Shockwave Ping | **Touchless Jump!** | Toggle `12H` / `24H` + Chime + Nightlight | **Touchless Start / Pause** | — |
+| **Short Press Button** | Feed Treat (`YUM! TREAT!`) | Switch View (`Radar` / `Scope` / `Tripwire`) | Switch View (`Sun/Moon` / `Scope` / `Smart Lamp`) | Trigger Shockwave Ping | **Jump** / Retry | Switch Clock Face *(or `+1` when editing)* | **Start / Pause** | Switch View (`Weather` / `WiFi Radar` / `Sign & Pixel` / `Pet Status`) |
+| **Double-Tap Button** | Cycle Show-Off Tricks (*Shades*, *Lasers*, *Love*, *Droid*) | Disarm Alarm / Reset Hits / Toggle Mute | Cycle Lamp Color or Reset Flips + Mute | Trigger Shockwave Ping | **Jump** | Set Time (`SET HOUR` → `SET MIN` → Done) | **Reset & Cycle (`25m` / `5m` / `Stopwatch`)** | Refresh Weather / Rescan Wi-Fi / Toggle Pixel Art |
+| **Wave Hand (IR Sensor)** | Pet (`HAPPY! ^ ^` + Droid Chirp) | Radar Lock, Scope Spike & Alarm | Cycle Lamp Color / Toggle Mute | Trigger Shockwave Ping | **Touchless Jump!** | Toggle `12H` / `24H` + Chime + Nightlight *(or Stop Ringing Alarm!)* | **Touchless Start / Pause** | *(Stops Ringing Alarm!)* |
 | **Hold Hand Near IR (`>0.9s`)** | **`PURRRRR.. ♥`** Cuddle Mode | Live Hold Timer (`HOLD: 1.4s`) | — | — | — | — | — | — |
 | **Hold Button (`0.65s`)** | **Switch to Next Mode** (`1 → 2 → 3 → 4 → 5 → 6 → 7 → 8`) | **Switch Mode** | **Switch Mode** | **Switch Mode** | **Switch Mode** | **Switch Mode** | **Switch Mode** | **Switch Mode** |
-| **Cover LDR (Dark)** | **`SLEEPY.. Zzz`** + Snore Bubble + Blue Nightlight | *(Disabled so IR works in dark)* | Moon View, Scope Shadow & **Auto Smart Lamp ON!** | Sleep Mode | *(Disabled during game)* | Soft Bedside Nightlight *(keeps clock visible)* | *(Disabled while focusing)* | *(Keeps sign visible)* |
+| **Cover LDR (Dark)** | **`SLEEPY.. Zzz`** + Snore Bubble + Blue Nightlight | *(Disabled so IR works in dark)* | Moon View, Scope Shadow & **Auto Smart Lamp ON!** | Sleep Mode | *(Disabled during game)* | Soft Bedside Nightlight *(keeps clock visible)* | *(Disabled while focusing)* | *(Keeps weather/sign visible)* |
 
-## Phone Wi-Fi Remote Control (Zero Extra Wiring!)
+## Phone Wi-Fi Hub (`192.168.4.1` / `http://robopet.local`)
 
-1. On your phone or laptop, connect to Wi-Fi network **`RoboPet-ESP32`** (Password: **`12345678`**).
-2. A captive portal pops up automatically—or open **`http://192.168.4.1`** in any browser.
-3. From your phone you can:
-   - **Sync Phone Clock:** Set the exact date and time with 1 tap.
-   - **Jump to Any Mode** (`1..8`) and view live `IR` / `LDR` / `Level` / `Hearts` / `High Score` telemetry.
-   - **Remote Pet Puppeteer:** Trigger *Treat*, *Pet*, *Party*, *Deal With It Shades*, *Lasers*, *Hearts*, *Droid*, *Woozy*, or *Yawn* anytime.
-   - **Chiptune Jukebox:** Play *Mario*, *Star Wars*, *Tetris*, *Nokia*, or *Level Up* while your pet wears pixel headphones and dances (`JUKEBOX!!`)!
-   - **RGB Light Studio:** Pick any custom solid color on the color wheel, or run *Rainbow*, *Breathe*, *Police*, *Candle*, *Off*, or *Auto (Mode)*.
-   - **OLED Desk Signboard:** Type any custom message (e.g. `CODING - DND`, `BRB`) to display or marquee-scroll on the OLED!
+1. Connect your phone or laptop to Wi-Fi **`RoboPet-ESP32`** (Password: **`12345678`**).
+2. Open **`http://192.168.4.1`** in your browser (or **`http://robopet.local`** once joined to your home Wi-Fi).
+3. Everything you can control live over Wi-Fi:
+   - **In-Browser Wi-Fi Setup:** Tap **Scan**, select your home Wi-Fi or phone hotspot, enter password, and connect in `AP+STA` dual mode (saved to flash!).
+   - **Auto Location, Timezone & Live Weather:** Once online, auto-detects your city/timezone, syncs NTP internet time, and displays live weather (`°C`, humidity, animated sky icon) on the OLED!
+   - **Live Phone Piano:** Play notes (`C4..C5`) right from your phone keyboard on the ESP32 buzzer with RGB rainbow flashes and OLED equalizer bars.
+   - **Touchless Alarm Clock:** Set an `HH:MM` alarm from your phone—when it rings & strobes, wave your hand over the IR sensor (or tap the button) to stop it!
+   - **`16×8` OLED Pixel Painter:** Draw pixel art on a clickable grid on your phone and mirror it live onto the OLED!
+   - **Remote Pet Puppeteer, Chiptune Jukebox, RGB Studio & Desk Signboard:** Trigger animations, play *Mario / Star Wars / Tetris / Nokia*, pick custom RGB colors, and send custom text banners to the OLED!
 
 ## Features
 
 - **8 Interactive Modes (Zero Rewiring):**
-  1. **Robo Pet (`MODE_PET`):** Living Tamagotchi companion with Hunger/Energy stats, XP & **Level-Up (`LV 1, 2, 3...`)** saved automatically to ESP32 Flash (`Preferences`), Wall-E/R2-D2 synth voice glides, warp-star boot intro, smooth eye interpolation + double-blinks, jukebox headphone dance, sleeping snore bubble, and **8 personality tricks** (*Deal With It* sunglasses with shine sweep, laser eyes, beating hearts, curious scanner, woozy eyes, wink, yawn, droid chatter).
-  2. **IR Sensor Scanner (`MODE_SCANNER`):** Detailed IR diagnostic & security toolkit (`IR Radar`, live scrolling `IR Scope`, and `Tripwire` police-light security alarm).
-  3. **LDR Light Lab (`MODE_LDRLAB`):** `Light Sun / Moon` telemetry, real-time `Light Scope` with pulse duration (`ms`) and flash `BPM`, plus an automatic `Smart Desk Lamp` (`WARM` / `GOLD` / `CYAN` / `RAINBOW`).
-  4. **Cyber Matrix (`MODE_MATRIX`):** Futuristic digital rain + bottom spectrum equalizer + smooth rainbow RGB glow. Wave your hand at the IR sensor or tap the button to fire an expanding shockwave ripple & sonar ping!
-  5. **Robo Dodger Arcade (`MODE_GAME`):** Playable side-scrolling runner right on the OLED! Dodge ground spikes and flying UFO drones using either the **Push Button** or **touchless IR hand-waves**, with persistent high scores saved to flash.
-  6. **Robo Desk Clock (`MODE_CLOCK`):** 3 switchable watch faces (**Big Cyber Digital**, **Mini Robo Pet + Clock**, **Analog Watch Dial**), `12H`/`24H` toggle on IR hand-wave, bedside night-dimming via LDR, 1-tap phone sync, button time-adjust (`2x` tap), Serial `T=HH:MM:SS` sync, and optional Wi-Fi NTP auto-sync.
-  7. **Focus Timer & Stopwatch (`MODE_FOCUS`):** `25m` Pomodoro, `5m` Break, and live Stopwatch with touchless IR/button start-pause, progress bar, and end fanfare.
-  8. **Wi-Fi Desk Sign & Pet Status (`MODE_SIGN`):** Displays your custom phone-sent OLED signboard text (`192.168.4.1`) and flips to live Food/Energy/Level/High Score bars.
+  1. **Robo Pet (`MODE_PET`):** Living Tamagotchi companion with Hunger/Energy stats, XP & **Level-Up (`LV 1, 2, 3...`)** saved automatically to ESP32 Flash (`Preferences`), Wall-E/R2-D2 synth voice glides, warp-star boot intro, smooth eye interpolation + double-blinks, jukebox headphone dance, sleeping snore bubble, and **8 personality tricks**.
+  2. **IR Sensor Scanner (`MODE_SCANNER`):** `IR Radar`, live scrolling `IR Scope`, and `Tripwire` police-light security alarm.
+  3. **LDR Light Lab (`MODE_LDRLAB`):** `Light Sun / Moon` telemetry, real-time `Light Scope` with pulse duration (`ms`) and flash `BPM`, plus an automatic `Smart Desk Lamp`.
+  4. **Cyber Matrix (`MODE_MATRIX`):** Falling digital rain + spectrum equalizer + rainbow RGB + IR shockwave ping.
+  5. **Robo Dodger Arcade (`MODE_GAME`):** Playable runner game using **Push Button** or **touchless IR waves**, with saved high scores.
+  6. **Robo Desk Clock (`MODE_CLOCK`):** 3 watch faces (**Big Cyber Digital**, **Mini Robo Pet + Clock**, **Analog Watch Dial**), `12H`/`24H` toggle, bedside dimming, phone sync, and NTP auto-sync.
+  7. **Focus Timer & Stopwatch (`MODE_FOCUS`):** `25m` Pomodoro, `5m` Break, and Stopwatch with touchless IR/button start-pause.
+  8. **Wi-Fi & Weather Hub (`MODE_WIFI`):** **Live Internet Weather**, **2.4GHz Wi-Fi Signal Radar** (`RSSI` bars), **Desk Signboard / Pixel Art**, and **Pet Status** bars.
 - **Every-5-Hearts Party Mode:** Every 5th heart triggers a `PARTY!! :D` hyperspace starfield celebration with rainbow RGB and fanfare.
 - **Auto I2C Detection:** Automatically detects `0x3C` or `0x3D` for the 0.96" SSD1306 OLED and logs live sensor states over Serial (`115200` baud).
 
