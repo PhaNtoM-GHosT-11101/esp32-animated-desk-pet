@@ -3,6 +3,8 @@
 #include <Adafruit_SSD1306.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
@@ -27,10 +29,17 @@ const int  IR_DETECTED      = LOW;    // Change to HIGH if your IR sensor trigge
 const int  LDR_DARK_STATE   = HIGH;   // Change to LOW if your LDR sleeps in light & wakes in dark
 const bool RGB_COMMON_ANODE = false;  // Change to true if your RGB module's 4th pin is + (3.3V)
 
-// Optional Wi-Fi for automatic Internet NTP Clock sync (leave "" to use offline clock!)
-const char* WIFI_SSID     = "";
-const char* WIFI_PASS     = "";
-const long  GMT_OFFSET_SEC = 19800;   // +05:30 IST (change for your timezone if using Wi-Fi)
+// Built-in Wi-Fi Hotspot (Connect your phone to control everything!)
+const char* AP_SSID = "RoboPet-ESP32";
+const char* AP_PASS = "12345678";
+
+// Optional Home Wi-Fi for automatic Internet NTP Clock sync (leave "" to use AP-only)
+const char* WIFI_SSID      = "";
+const char* WIFI_PASS      = "";
+const long  GMT_OFFSET_SEC = 19800;   // +05:30 IST
+
+WebServer server(80);
+DNSServer dnsServer;
 
 // -------- PERSISTENT STORAGE --------
 Preferences prefs;
@@ -45,7 +54,8 @@ enum AppMode {
   MODE_MATRIX,
   MODE_GAME,
   MODE_CLOCK,
-  MODE_STATS,
+  MODE_FOCUS,
+  MODE_SIGN,
   MODE_COUNT
 };
 
@@ -56,17 +66,43 @@ int loveCount  = 0;
 int highScore  = 0;
 int petLevel   = 1;
 int petXP      = 0;
-float hunger   = 90.0f;  // 0 = starving, 100 = full
-float energy   = 95.0f;  // 0 = exhausted, 100 = rested
+float hunger   = 90.0f;
+float energy   = 95.0f;
+
+// -------- RGB OVERRIDE (Controlled from Phone Web App!) --------
+enum RgbOverride {
+  RGB_AUTO = 0,
+  RGB_SOLID,
+  RGB_RAINBOW,
+  RGB_BREATHE,
+  RGB_POLICE,
+  RGB_CANDLE,
+  RGB_OFF
+};
+RgbOverride rgbOverride = RGB_AUTO;
+uint8_t customR = 0, customG = 180, customB = 255;
+
+// -------- DESK SIGNBOARD & REMOTE DANCE --------
+int signSubMode = 0; // 0 = Custom Desk Sign / Wi-Fi Card, 1 = Pet Status Bars
+String deskMsg = "ROBO PET ONLINE";
+unsigned long danceUntil = 0;
 
 // -------- CLOCK STATE --------
-int clockFace = 0;          // 0 = Big Digital, 1 = Pet + Clock, 2 = Analog Watch
-int clockEditField = 0;     // 0 = Normal, 1 = Edit Hour, 2 = Edit Minute
+int clockFace = 0;
+int clockEditField = 0;
 bool clockUse24H = false;
 unsigned long clockFlashUntil = 0;
-bool wifiSyncStarted = false;
 
-// -------- NON-BLOCKING SOUND & SYNTH ENGINE --------
+// -------- FOCUS TIMER / STOPWATCH STATE --------
+int focusPreset = 0;        // 0 = 25m Pomodoro, 1 = 5m Break, 2 = Stopwatch
+bool focusRunning = false;
+unsigned long focusTotalSec = 1500;
+unsigned long focusRemainMs = 1500000;
+unsigned long focusElapsedMs = 0;
+unsigned long focusLastTickMs = 0;
+unsigned long focusDoneUntil = 0;
+
+// -------- NON-BLOCKING SOUND & JUKEBOX ENGINE --------
 struct Note {
   uint16_t freq;
   uint16_t ms;
@@ -81,6 +117,25 @@ const Note MEL_SWAG[]     = {{330, 80}, {330, 80}, {392, 80}, {440, 140}, {392, 
 const Note MEL_WINK[]     = {{1319, 45}, {1760, 75}};
 const Note MEL_CHIME[]    = {{1047, 80}, {1568, 160}};
 const Note MEL_GAMEOVER[] = {{494, 95}, {440, 95}, {392, 95}, {262, 240}};
+
+// Jukebox Melodies
+const Note MEL_MARIO[] = {
+  {659, 110}, {659, 110}, {0, 90}, {659, 110}, {0, 90}, {523, 110}, {659, 110}, {0, 90},
+  {784, 220}, {0, 180}, {392, 220}
+};
+const Note MEL_IMPERIAL[] = {
+  {440, 280}, {440, 280}, {440, 280}, {349, 200}, {523, 90},
+  {440, 280}, {349, 200}, {523, 90}, {440, 480}
+};
+const Note MEL_TETRIS[] = {
+  {659, 200}, {494, 110}, {523, 110}, {587, 200}, {523, 110}, {494, 110},
+  {440, 200}, {440, 110}, {523, 110}, {659, 200}, {587, 110}, {523, 110}, {494, 300}
+};
+const Note MEL_NOKIA[] = {
+  {1319, 100}, {1175, 100}, {740, 200}, {831, 200},
+  {1109, 100}, {988, 100}, {587, 200}, {659, 200},
+  {988, 100}, {880, 100}, {554, 200}, {659, 200}, {880, 400}
+};
 
 enum SoundKind { SND_NONE, SND_MELODY, SND_SWEEP, SND_DROID };
 SoundKind sndKind = SND_NONE;
@@ -137,7 +192,7 @@ void updateSound(unsigned long now) {
         sndKind = SND_NONE;
       } else {
         melInGap = true;
-        sndTimerMs = now + 15;
+        sndTimerMs = now + 18;
       }
     } else {
       melInGap = false;
@@ -167,7 +222,7 @@ void updateSound(unsigned long now) {
 }
 
 // -------- RGB HELPERS --------
-void setRGB(int r, int g, int b) {
+void writeRgbPins(int r, int g, int b) {
   if (RGB_COMMON_ANODE) {
     r = 255 - r;
     g = 255 - g;
@@ -178,18 +233,51 @@ void setRGB(int r, int g, int b) {
   analogWrite(RGB_B_PIN, constrain(b, 0, 255));
 }
 
-void setRainbowRGB(uint8_t hue, uint8_t bright) {
+void setRGB(int r, int g, int b) {
+  if (rgbOverride != RGB_AUTO) return;
+  writeRgbPins(r, g, b);
+}
+
+void rainbowCalc(uint8_t hue, uint8_t bright, int &r, int &g, int &b) {
   uint8_t region = hue / 43;
   uint8_t rem = (hue - (region * 43)) * 6;
   uint8_t q = (bright * (255 - rem)) >> 8;
   uint8_t t = (bright * rem) >> 8;
   switch (region) {
-    case 0:  setRGB(bright, t, 0); break;
-    case 1:  setRGB(q, bright, 0); break;
-    case 2:  setRGB(0, bright, t); break;
-    case 3:  setRGB(0, q, bright); break;
-    case 4:  setRGB(t, 0, bright); break;
-    default: setRGB(bright, 0, q); break;
+    case 0:  r = bright; g = t;      b = 0; break;
+    case 1:  r = q;      g = bright; b = 0; break;
+    case 2:  r = 0;      g = bright; b = t; break;
+    case 3:  r = 0;      g = q;      b = bright; break;
+    case 4:  r = t;      g = 0;      b = bright; break;
+    default: r = bright; g = 0;      b = q; break;
+  }
+}
+
+void setRainbowRGB(uint8_t hue, uint8_t bright) {
+  if (rgbOverride != RGB_AUTO) return;
+  int r, g, b;
+  rainbowCalc(hue, bright, r, g, b);
+  writeRgbPins(r, g, b);
+}
+
+void updateRgbOverride(unsigned long now) {
+  if (rgbOverride == RGB_SOLID) {
+    writeRgbPins(customR, customG, customB);
+  } else if (rgbOverride == RGB_RAINBOW) {
+    int r, g, b;
+    rainbowCalc((now / 12) & 255, 255, r, g, b);
+    writeRgbPins(r, g, b);
+  } else if (rgbOverride == RGB_BREATHE) {
+    float k = (sin(now * 0.004) + 1.0f) * 0.5f;
+    writeRgbPins((int)(customR * k), (int)(customG * k), (int)(customB * k));
+  } else if (rgbOverride == RGB_POLICE) {
+    if ((now / 110) % 2 == 0) writeRgbPins(255, 0, 0);
+    else writeRgbPins(0, 30, 255);
+  } else if (rgbOverride == RGB_CANDLE) {
+    int flick = random(140, 255);
+    writeRgbPins(flick, (flick * 45) / 100, 0);
+  } else if (rgbOverride == RGB_OFF) {
+    writeRgbPins(0, 0, 0);
   }
 }
 
@@ -203,7 +291,7 @@ void initClockFromCompileTime() {
   int year = atoi(__DATE__ + 7);
   int hh   = atoi(__TIME__);
   int mm   = atoi(__TIME__ + 3);
-  int ss   = atoi(__TIME__ + 6) + 12; // ~12s offset for compile & flash upload
+  int ss   = atoi(__TIME__ + 6) + 12;
 
   struct tm t = {0};
   t.tm_year = year - 1900;
@@ -212,6 +300,19 @@ void initClockFromCompileTime() {
   t.tm_hour = hh;
   t.tm_min  = mm;
   t.tm_sec  = ss;
+  time_t epoch = mktime(&t);
+  struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+}
+
+void setClockFull(int year, int mon, int day, int hh, int mm, int ss) {
+  struct tm t = {0};
+  t.tm_year = year - 1900;
+  t.tm_mon  = constrain(mon, 0, 11);
+  t.tm_mday = constrain(day, 1, 31);
+  t.tm_hour = constrain(hh, 0, 23);
+  t.tm_min  = constrain(mm, 0, 59);
+  t.tm_sec  = constrain(ss, 0, 59);
   time_t epoch = mktime(&t);
   struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
   settimeofday(&tv, nullptr);
@@ -245,7 +346,6 @@ void processSerialCommands() {
   if (!Serial.available()) return;
   String cmd = Serial.readStringUntil('\n');
   cmd.trim();
-  // Accept T=HH:MM or T=HH:MM:SS
   if (cmd.startsWith("T=") || cmd.startsWith("t=")) {
     int hh = 0, mm = 0, ss = 0;
     int parsed = sscanf(cmd.c_str() + 2, "%d:%d:%d", &hh, &mm, &ss);
@@ -317,8 +417,8 @@ int matrixLen[MATRIX_COLS];
 bool shockActive = false;
 unsigned long shockStartMs = 0;
 
-// -------- IR SCANNER / RADAR / SCOPE STATE --------
-int scanSubMode = 0;              // 0 = Radar, 1 = Live Scope, 2 = Tripwire Alarm
+// -------- IR SCANNER STATE --------
+int scanSubMode = 0;
 bool scanMute = false;
 int scanHits = 0;
 unsigned long scanLastDurMs = 0;
@@ -329,8 +429,8 @@ uint8_t scopeHist[SCOPE_LEN];
 float scanAngle = 0.0f;
 
 // -------- LDR LIGHT LAB STATE --------
-int ldrSubMode = 0;               // 0 = Sun/Moon, 1 = Light Scope + BPM, 2 = Smart Desk Lamp
-int ldrLampColor = 0;             // 0 = WARM, 1 = GOLD, 2 = CYAN, 3 = RAINBOW
+int ldrSubMode = 0;
+int ldrLampColor = 0;
 bool ldrMute = false;
 int ldrFlips = 0;
 int ldrBpm = 0;
@@ -397,6 +497,15 @@ void triggerJump() {
     playerOnGround = false;
     startSweep(420, 1050, 5, 14);
   }
+}
+
+// -------- FOCUS TIMER HELPERS --------
+void resetFocusPreset() {
+  focusRunning = false;
+  focusElapsedMs = 0;
+  if (focusPreset == 0)      { focusTotalSec = 1500; focusRemainMs = 1500000UL; }
+  else if (focusPreset == 1) { focusTotalSec = 300;  focusRemainMs = 300000UL;  }
+  else                       { focusTotalSec = 0;    focusRemainMs = 0;         }
 }
 
 // -------- OLED PRIMITIVES --------
@@ -580,14 +689,41 @@ void renderModeBanner(unsigned long now) {
   display.setTextSize(1);
   display.setCursor(32, 21);
   display.print("SWITCHED TO:");
-  display.setCursor(20, 36);
+  display.setCursor(16, 36);
   if (currentMode == MODE_PET)     display.print("1. ROBO PET");
   if (currentMode == MODE_SCANNER) display.print("2. IR SCANNER");
   if (currentMode == MODE_LDRLAB)  display.print("3. LDR LIGHT LAB");
   if (currentMode == MODE_MATRIX)  display.print("4. CYBER MATRIX");
   if (currentMode == MODE_GAME)    display.print("5. ROBO DODGER!");
   if (currentMode == MODE_CLOCK)   display.print("6. ROBO CLOCK");
-  if (currentMode == MODE_STATS)   display.print("7. PET STATUS");
+  if (currentMode == MODE_FOCUS)   display.print("7. FOCUS TIMER");
+  if (currentMode == MODE_SIGN)    display.print("8. WIFI & SIGN");
+}
+
+void renderDanceScene(unsigned long now) {
+  setRainbowRGB((now / 5) & 255, 255);
+  if (!oledReady) return;
+  drawTopBar("JUKEBOX!!", now);
+
+  int bobX = (int)(sin(now * 0.015) * 4.0);
+  int bobY = abs((int)(sin(now * 0.030) * 3.0));
+  // Cute pixel headphones band & ear cups
+  display.drawCircle(64 + bobX, 39 - bobY, 22, SSD1306_WHITE);
+  display.fillRect(36 + bobX, 40 - bobY, 56, 23, SSD1306_BLACK);
+  display.fillRoundRect(16 + bobX, 31 - bobY, 7, 16, 2, SSD1306_WHITE);
+  display.fillRoundRect(105 + bobX, 31 - bobY, 7, 16, 2, SSD1306_WHITE);
+
+  drawHappyEye(44 + bobX, 39 - bobY);
+  drawHappyEye(84 + bobX, 39 - bobY);
+  drawCuteMouth(64 + bobX, 52 - bobY, ((now / 160) % 2) == 0);
+
+  // Floating music notes on left & right
+  int ny1 = 56 - ((now / 26) % 34);
+  int ny2 = 56 - (((now / 26) + 17) % 34);
+  display.fillCircle(8, ny1, 2, SSD1306_WHITE);
+  display.drawLine(10, ny1, 10, ny1 - 6, SSD1306_WHITE);
+  display.fillCircle(118, ny2, 2, SSD1306_WHITE);
+  display.drawLine(120, ny2, 120, ny2 - 6, SSD1306_WHITE);
 }
 
 void renderLevelUpScene(unsigned long now) {
@@ -720,6 +856,10 @@ void renderSleepScene(unsigned long now) {
   int breath = (int)(sin(now * 0.0028) * 2.0);
   drawSleepEye(40, 42 + breath);
   drawSleepEye(88, 42 + breath);
+
+  // Cute expanding/shrinking snore bubble!
+  int bubR = 2 + (int)((sin(now * 0.0035) + 1.0) * 2.5);
+  display.drawCircle(69, 53, bubR, SSD1306_WHITE);
 
   display.setTextColor(SSD1306_WHITE);
   for (int i = 0; i < 3; i++) {
@@ -914,22 +1054,16 @@ void renderIdleOrTrick(unsigned long now) {
   setRGB(0, 180, 255);
 }
 
-// -------- MODE 2: IR SENSOR SCANNER (RADAR + SCOPE + TRIPWIRE) --------
+// -------- MODE 2: IR SENSOR SCANNER --------
 void renderScannerMode(unsigned long now) {
   int rawIr = digitalRead(IR_PIN);
   bool detected = (rawIr == IR_DETECTED);
 
-  // Shift oscilloscope history every frame
-  for (int i = 0; i < SCOPE_LEN - 1; i++) {
-    scopeHist[i] = scopeHist[i + 1];
-  }
+  for (int i = 0; i < SCOPE_LEN - 1; i++) scopeHist[i] = scopeHist[i + 1];
   scopeHist[SCOPE_LEN - 1] = detected ? 1 : 0;
 
-  if (scanAlarmActive && now >= scanAlarmUntil && !detected) {
-    scanAlarmActive = false;
-  }
+  if (scanAlarmActive && now >= scanAlarmUntil && !detected) scanAlarmActive = false;
 
-  // RGB feedback
   if (scanSubMode == 2 && scanAlarmActive) {
     if ((now / 110) % 2 == 0) setRGB(255, 0, 0);
     else setRGB(0, 40, 255);
@@ -941,7 +1075,6 @@ void renderScannerMode(unsigned long now) {
 
   if (!oledReady) return;
 
-  // Top yellow header
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(3, 4);
@@ -956,7 +1089,6 @@ void renderScannerMode(unsigned long now) {
   display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
 
   if (scanSubMode == 0) {
-    // VIEW 1: Sweeping Radar + Detailed Telemetry
     const int cx = 29, cy = 39, r = 21;
     display.drawCircle(cx, cy, r, SSD1306_WHITE);
     display.drawCircle(cx, cy, 11, SSD1306_WHITE);
@@ -964,9 +1096,7 @@ void renderScannerMode(unsigned long now) {
     display.drawLine(cx, cy - r, cx, cy + r, SSD1306_WHITE);
 
     scanAngle += 0.14f;
-    int bx = cx + (int)(cos(scanAngle) * (r - 1));
-    int by = cy + (int)(sin(scanAngle) * (r - 1));
-    display.drawLine(cx, cy, bx, by, SSD1306_WHITE);
+    display.drawLine(cx, cy, cx + (int)(cos(scanAngle) * (r - 1)), cy + (int)(sin(scanAngle) * (r - 1)), SSD1306_WHITE);
 
     if (detected) {
       int pulseR = 3 + ((now / 120) % 3);
@@ -976,7 +1106,6 @@ void renderScannerMode(unsigned long now) {
 
     display.setCursor(55, 19);
     display.print(detected ? "OBJ: DETECT!" : "OBJ: CLEAR");
-
     display.setCursor(55, 30);
     display.print("PIN: ");
     display.print(rawIr ? "HIGH(1)" : "LOW(0)");
@@ -991,31 +1120,23 @@ void renderScannerMode(unsigned long now) {
     display.print("HITS:");
     display.print(scanHits);
     display.print(" Tap>");
-  }
-  else if (scanSubMode == 1) {
-    // VIEW 2: Live Scrolling Digital Waveform Oscilloscope
-    const int yHigh = 24;
-    const int yLow  = 46;
+  } else if (scanSubMode == 1) {
+    const int yHigh = 24, yLow = 46;
     display.drawLine(4, yHigh, 6, yHigh, SSD1306_WHITE);
     display.drawLine(4, yLow, 6, yLow, SSD1306_WHITE);
-
     for (int i = 1; i < SCOPE_LEN; i++) {
-      int x0 = 4 + (i - 1);
-      int x1 = 4 + i;
+      int x0 = 4 + (i - 1), x1 = 4 + i;
       int y0 = scopeHist[i - 1] ? yHigh : yLow;
       int y1 = scopeHist[i] ? yHigh : yLow;
       display.drawLine(x0, y0, x1, y0, SSD1306_WHITE);
       if (y0 != y1) display.drawLine(x1, y0, x1, y1, SSD1306_WHITE);
     }
-
     display.setCursor(4, 53);
     display.print(detected ? "DETECTED!  " : "CLEAR      ");
     display.setCursor(78, 53);
     display.print("HITS:");
     display.print(scanHits);
-  }
-  else {
-    // VIEW 3: Security Tripwire Guard
+  } else {
     if (scanAlarmActive) {
       if ((now / 150) % 2 == 0) {
         display.fillRoundRect(6, 20, 116, 24, 5, SSD1306_WHITE);
@@ -1045,37 +1166,31 @@ void renderScannerMode(unsigned long now) {
   }
 }
 
-// -------- MODE 3: LDR LIGHT LAB (SUN/MOON + LIGHT SCOPE + SMART LAMP) --------
+// -------- MODE 3: LDR LIGHT LAB --------
 void renderLdrLabMode(unsigned long now) {
   int rawLdr = digitalRead(LDR_PIN);
   bool isDark = (rawLdr == LDR_DARK_STATE);
   bool isBright = !isDark;
 
-  // Shift light waveform history every frame (1 = Bright, 0 = Dark)
-  for (int i = 0; i < SCOPE_LEN - 1; i++) {
-    ldrScopeHist[i] = ldrScopeHist[i + 1];
-  }
+  for (int i = 0; i < SCOPE_LEN - 1; i++) ldrScopeHist[i] = ldrScopeHist[i + 1];
   ldrScopeHist[SCOPE_LEN - 1] = isBright ? 1 : 0;
 
-  // RGB feedback
   if (ldrSubMode == 2) {
-    // SMART AUTO DESK LAMP: full brightness when dark, off when bright!
     if (isDark) {
-      if (ldrLampColor == 0)      setRGB(255, 210, 145); // Cozy warm white
-      else if (ldrLampColor == 1) setRGB(255, 130, 0);   // Sunset gold
-      else if (ldrLampColor == 2) setRGB(0, 220, 255);   // Neon cyan
+      if (ldrLampColor == 0)      setRGB(255, 210, 145);
+      else if (ldrLampColor == 1) setRGB(255, 130, 0);
+      else if (ldrLampColor == 2) setRGB(0, 220, 255);
       else                        setRainbowRGB((now / 16) & 255, 255);
     } else {
-      setRGB(0, 0, 0); // Room is bright -> Lamp off
+      setRGB(0, 0, 0);
     }
   } else {
-    if (isBright) setRGB(255, 175, 20);  // Sunlight gold
-    else          setRGB(15, 25, 170);   // Moonlit indigo
+    if (isBright) setRGB(255, 175, 20);
+    else          setRGB(15, 25, 170);
   }
 
   if (!oledReady) return;
 
-  // Top yellow bar
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(3, 4);
@@ -1095,10 +1210,8 @@ void renderLdrLabMode(unsigned long now) {
   display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
 
   if (ldrSubMode == 0) {
-    // VIEW 1: Animated Sun / Moon + Light Telemetry
     const int cx = 27, cy = 39;
     if (isBright) {
-      // Spinning 8-ray Sun
       display.fillCircle(cx, cy, 8, SSD1306_WHITE);
       float rot = now * 0.0025f;
       for (int i = 0; i < 8; i++) {
@@ -1107,7 +1220,6 @@ void renderLdrLabMode(unsigned long now) {
                          cx + (int)(cos(a) * 17), cy + (int)(sin(a) * 17), SSD1306_WHITE);
       }
     } else {
-      // Crescent Moon + Twinkling Stars
       display.fillCircle(cx, cy, 12, SSD1306_WHITE);
       display.fillCircle(cx + 5, cy - 3, 10, SSD1306_BLACK);
       if ((now / 300) % 2 == 0) display.drawPixel(10, 24, SSD1306_WHITE);
@@ -1115,41 +1227,31 @@ void renderLdrLabMode(unsigned long now) {
       display.drawPixel(13, 52, SSD1306_WHITE);
       display.drawPixel(42, 54, SSD1306_WHITE);
     }
-
     display.setCursor(52, 19);
     display.print(isBright ? "SKY: BRIGHT!" : "SKY: DARK!");
-
     display.setCursor(52, 30);
     display.print("PIN: ");
     display.print(rawLdr ? "HIGH(1)" : "LOW(0)");
-
     float secNow = (now - ldrStateStartMs) / 1000.0f;
     display.setCursor(52, 41);
     display.print(isBright ? "DAY: " : "DRK: ");
     display.print(secNow, 1);
     display.print("s");
-
     display.setCursor(52, 52);
     display.print("FLIPS:");
     display.print(ldrFlips);
     display.print(" >");
-  }
-  else if (ldrSubMode == 1) {
-    // VIEW 2: Real-Time Light/Shadow Oscilloscope + Pulse & BPM
-    const int yBright = 23;
-    const int yDark   = 45;
+  } else if (ldrSubMode == 1) {
+    const int yBright = 23, yDark = 45;
     display.drawLine(4, yBright, 6, yBright, SSD1306_WHITE);
     display.drawLine(4, yDark, 6, yDark, SSD1306_WHITE);
-
     for (int i = 1; i < SCOPE_LEN; i++) {
-      int x0 = 4 + (i - 1);
-      int x1 = 4 + i;
+      int x0 = 4 + (i - 1), x1 = 4 + i;
       int y0 = ldrScopeHist[i - 1] ? yBright : yDark;
       int y1 = ldrScopeHist[i] ? yBright : yDark;
       display.drawLine(x0, y0, x1, y0, SSD1306_WHITE);
       if (y0 != y1) display.drawLine(x1, y0, x1, y1, SSD1306_WHITE);
     }
-
     display.setCursor(4, 53);
     if (ldrLastDurMs >= 1000) {
       display.print("LAST:"); display.print(ldrLastDurMs / 1000.0f, 1); display.print("s");
@@ -1157,27 +1259,19 @@ void renderLdrLabMode(unsigned long now) {
       display.print("LAST:"); display.print(ldrLastDurMs); display.print("ms");
     }
     display.setCursor(74, 53);
-    if (ldrBpm > 0) {
-      display.print("BPM:"); display.print(ldrBpm);
-    } else {
-      display.print("FLIPS:"); display.print(ldrFlips);
-    }
-  }
-  else {
-    // VIEW 3: Smart Auto Desk Night-Lamp
-    // Draw cute desk lamp on left
-    display.fillRect(10, 56, 26, 4, SSD1306_WHITE);               // base
-    display.drawLine(22, 56, 16, 36, SSD1306_WHITE);              // lower arm
-    display.drawLine(16, 36, 30, 24, SSD1306_WHITE);              // upper arm
-    display.fillTriangle(24, 32, 36, 21, 44, 32, SSD1306_WHITE);  // shade
+    if (ldrBpm > 0) { display.print("BPM:"); display.print(ldrBpm); }
+    else            { display.print("FLIPS:"); display.print(ldrFlips); }
+  } else {
+    display.fillRect(10, 56, 26, 4, SSD1306_WHITE);
+    display.drawLine(22, 56, 16, 36, SSD1306_WHITE);
+    display.drawLine(16, 36, 30, 24, SSD1306_WHITE);
+    display.fillTriangle(24, 32, 36, 21, 44, 32, SSD1306_WHITE);
     if (isDark) {
-      // Animated light beams radiating downward!
       int flick = ((now / 150) % 2);
       display.drawLine(28, 35, 22, 51 + flick, SSD1306_WHITE);
       display.drawLine(34, 35, 34, 53 - flick, SSD1306_WHITE);
       display.drawLine(40, 35, 46, 51 + flick, SSD1306_WHITE);
     }
-
     if (isDark) {
       display.fillRoundRect(54, 19, 68, 15, 3, SSD1306_WHITE);
       display.setTextColor(SSD1306_BLACK);
@@ -1189,18 +1283,16 @@ void renderLdrLabMode(unsigned long now) {
       display.setCursor(62, 23);
       display.print("STANDBY");
     }
-
     display.setCursor(54, 39);
     display.print("MODE: ");
     const char* fullNames[] = {"WARM", "GOLD", "CYAN", "RNBW"};
     display.print(fullNames[ldrLampColor]);
-
     display.setCursor(54, 51);
     display.print("2xTap=Color");
   }
 }
 
-// -------- MODE 4: CYBER MATRIX + SPECTRUM DESK SHOW --------
+// -------- MODE 4: CYBER MATRIX --------
 void renderMatrixMode(unsigned long now) {
   setRainbowRGB((now / 15) & 255, 190);
   if (!oledReady) return;
@@ -1252,7 +1344,7 @@ void renderMatrixMode(unsigned long now) {
   }
 }
 
-// -------- MODE 3: ROBO DODGER MINI ARCADE GAME --------
+// -------- MODE 5: ROBO DODGER GAME --------
 void renderGameMode(unsigned long now) {
   if (oledReady) {
     display.setTextSize(1);
@@ -1341,13 +1433,10 @@ void renderGameMode(unsigned long now) {
 
   display.drawLine(0, 60, 127, 60, SSD1306_WHITE);
   int scroll = (int)(now / 35) % 16;
-  for (int gx = -scroll; gx < 128; gx += 16) {
-    display.drawLine(gx, 62, gx + 6, 62, SSD1306_WHITE);
-  }
+  for (int gx = -scroll; gx < 128; gx += 16) display.drawLine(gx, 62, gx + 6, 62, SSD1306_WHITE);
   for (int s = 0; s < 5; s++) {
     int sx = 127 - (((now / 45) + s * 29) % 128);
-    int sy = 16 + s * 7;
-    display.drawPixel(sx, sy, SSD1306_WHITE);
+    display.drawPixel(sx, 16 + s * 7, SSD1306_WHITE);
   }
 
   for (int i = 0; i < MAX_OBS; i++) {
@@ -1372,13 +1461,12 @@ void renderGameMode(unsigned long now) {
   }
 }
 
-// -------- MODE 4: ROBO DESK CLOCK (3 FACES + NIGHT MODE + SET TIME) --------
+// -------- MODE 6: ROBO DESK CLOCK --------
 void renderClockMode(unsigned long now) {
-  // Subtle ambient clock glow (dims automatically in dark room!)
   if (now < clockFlashUntil) {
     setRGB(255, 210, 120);
   } else if (isSleeping) {
-    setRGB(0, 0, 14); // Soft bedside nightlight
+    setRGB(0, 0, 14);
   } else {
     int breath = 35 + (int)((sin(now * 0.002) + 1.0) * 40.0);
     setRGB(0, breath, breath + 60);
@@ -1402,7 +1490,6 @@ void renderClockMode(unsigned long now) {
   strftime(dateBuf, sizeof(dateBuf), "%a %b %d", &ti);
   for (int i = 0; dateBuf[i]; i++) dateBuf[i] = toupper(dateBuf[i]);
 
-  // Top yellow bar
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(3, 4);
@@ -1426,14 +1513,12 @@ void renderClockMode(unsigned long now) {
   snprintf(sStr, sizeof(sStr), "%02d", ti.tm_sec);
 
   if (clockFace == 0) {
-    // FACE 1: Big Cyber Digital Desk Clock
     display.setTextSize(3);
     display.setCursor(5, 24);
     display.print(hideHr ? "  " : hStr);
     display.print((clockEditField == 0 && !blinkOn) ? " " : ":");
     display.print(hideMin ? "  " : mStr);
 
-    // AM/PM + Seconds on right
     display.setTextSize(1);
     display.setCursor(102, 21);
     display.print(clockUse24H ? "24H" : ampm);
@@ -1441,13 +1526,9 @@ void renderClockMode(unsigned long now) {
     display.setCursor(100, 32);
     display.print(sStr);
 
-    // Seconds progress bar at bottom
     display.drawRect(4, 55, 120, 6, SSD1306_WHITE);
-    int barW = (ti.tm_sec * 116) / 59;
-    display.fillRect(6, 57, barW, 2, SSD1306_WHITE);
-  }
-  else if (clockFace == 1) {
-    // FACE 2: Cute Mini Robo Pet + Digital Clock
+    display.fillRect(6, 57, (ti.tm_sec * 116) / 59, 2, SSD1306_WHITE);
+  } else if (clockFace == 1) {
     display.drawRoundRect(3, 19, 44, 41, 6, SSD1306_WHITE);
     bool petBlink = ((now % 3200) < 140);
     int lookX = (int)(sin(now * 0.0018) * 3.0);
@@ -1475,21 +1556,15 @@ void renderClockMode(unsigned long now) {
 
     display.drawRect(54, 55, 70, 5, SSD1306_WHITE);
     display.fillRect(56, 57, (ti.tm_sec * 66) / 59, 1, SSD1306_WHITE);
-  }
-  else {
-    // FACE 3: Analog Watch Dial + Digital Readout
+  } else {
     const int cx = 31, cy = 39, r = 21;
     display.drawCircle(cx, cy, r, SSD1306_WHITE);
     display.fillCircle(cx, cy, 2, SSD1306_WHITE);
     for (int i = 0; i < 12; i++) {
       float a = (i * 30.0f - 90.0f) * 0.0174533f;
-      int x1 = cx + (int)(cos(a) * (r - 3));
-      int y1 = cy + (int)(sin(a) * (r - 3));
-      int x2 = cx + (int)(cos(a) * r);
-      int y2 = cy + (int)(sin(a) * r);
-      display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+      display.drawLine(cx + (int)(cos(a) * (r - 3)), cy + (int)(sin(a) * (r - 3)),
+                       cx + (int)(cos(a) * r), cy + (int)(sin(a) * r), SSD1306_WHITE);
     }
-
     float hAng = (((rawH % 12) + ti.tm_min / 60.0f) * 30.0f - 90.0f) * 0.0174533f;
     float mAng = ((ti.tm_min + ti.tm_sec / 60.0f) * 6.0f - 90.0f) * 0.0174533f;
     float sAng = (ti.tm_sec * 6.0f - 90.0f) * 0.0174533f;
@@ -1513,30 +1588,131 @@ void renderClockMode(unsigned long now) {
   }
 }
 
-// -------- MODE 5: PET STATUS & GUIDE SCREEN --------
-void renderStatsMode(unsigned long now) {
-  setRGB(120, 40, 255);
+// -------- MODE 7: FOCUS POMODORO TIMER & STOPWATCH --------
+void renderFocusMode(unsigned long now) {
+  if (focusRunning) {
+    unsigned long dt = now - focusLastTickMs;
+    focusLastTickMs = now;
+    if (focusPreset == 2) {
+      focusElapsedMs += dt;
+    } else {
+      if (dt >= focusRemainMs) {
+        focusRemainMs = 0;
+        focusRunning = false;
+        focusDoneUntil = now + 3500;
+        startMelody(MEL_PARTY, 6);
+      } else {
+        focusRemainMs -= dt;
+      }
+    }
+  } else {
+    focusLastTickMs = now;
+  }
+
+  if (now < focusDoneUntil) setRainbowRGB((now / 4) & 255, 255);
+  else if (focusRunning)    setRGB(0, 210, 90);
+  else                      setRGB(255, 130, 0);
+
   if (!oledReady) return;
-  drawTopBar("PET STATUS", now);
 
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(4, 19);
-  display.print("LV:"); display.print(petLevel);
-  display.print("  BEST:"); display.print(highScore);
+  display.setCursor(3, 4);
+  if (focusPreset == 0)      display.print("FOCUS 25M");
+  else if (focusPreset == 1) display.print("BREAK 5M");
+  else                       display.print("STOPWATCH");
 
-  display.setCursor(4, 31);
-  display.print("FOOD");
-  display.drawRect(34, 31, 88, 7, SSD1306_WHITE);
-  display.fillRect(36, 33, (int)((hunger / 100.0f) * 84.0f), 3, SSD1306_WHITE);
+  display.setCursor(78, 4);
+  if (now < focusDoneUntil)  display.print("DONE!!");
+  else if (focusRunning)     display.print("RUNNING");
+  else                       display.print("PAUSED");
+  display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
 
-  display.setCursor(4, 42);
-  display.print("ENGY");
-  display.drawRect(34, 42, 88, 7, SSD1306_WHITE);
-  display.fillRect(36, 44, (int)((energy / 100.0f) * 84.0f), 3, SSD1306_WHITE);
+  unsigned long showSec = (focusPreset == 2) ? (focusElapsedMs / 1000UL) : ((focusRemainMs + 999UL) / 1000UL);
+  int mins = showSec / 60;
+  int secs = showSec % 60;
+  char tStr[8];
+  snprintf(tStr, sizeof(tStr), "%02d:%02d", min(99, mins), secs);
 
-  display.setCursor(4, 54);
-  display.print("Hold Btn = Next Mode");
+  display.setTextSize(3);
+  display.setCursor(19, 22);
+  display.print(tStr);
+
+  if (focusPreset != 2 && focusTotalSec > 0) {
+    display.drawRect(6, 51, 116, 6, SSD1306_WHITE);
+    int w = (int)((showSec * 112UL) / focusTotalSec);
+    display.fillRect(8, 53, w, 2, SSD1306_WHITE);
+  } else {
+    display.setTextSize(1);
+    display.setCursor(12, 53);
+    display.print("Tap/Wave=Run 2x=Rst");
+  }
+}
+
+// -------- MODE 8: WI-FI REMOTE DESK SIGN & PET STATUS --------
+void renderSignAndStatsMode(unsigned long now) {
+  setRGB(120, 40, 255);
+  if (!oledReady) return;
+
+  if (signSubMode == 0) {
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(3, 4);
+    display.print("DESK SIGN");
+    display.setCursor(66, 4);
+    display.print("192.168.4.1");
+    display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
+
+    // Animated border box
+    display.drawRoundRect(3, 18, 122, 32, 5, SSD1306_WHITE);
+    int msgLen = deskMsg.length();
+    if (msgLen <= 9) {
+      display.setTextSize(2);
+      int cx = max(6, (128 - msgLen * 12) / 2);
+      display.setCursor(cx, 27);
+      display.print(deskMsg);
+    } else if (msgLen <= 19) {
+      display.setTextSize(1);
+      int cx = max(6, (128 - msgLen * 6) / 2);
+      display.setCursor(cx, 30);
+      display.print(deskMsg);
+    } else {
+      display.setTextSize(1);
+      display.setTextWrap(false);
+      int totalW = msgLen * 6 + 40;
+      int offset = (now / 40) % totalW;
+      display.setCursor(124 - offset, 30);
+      display.print(deskMsg);
+      display.setTextWrap(true);
+    }
+
+    display.setTextSize(1);
+    display.setCursor(4, 54);
+    display.print("WiFi:");
+    display.print(AP_SSID);
+  } else {
+    drawTopBar("PET STATUS", now);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(4, 19);
+    display.print("LV:"); display.print(petLevel);
+    display.print("  BEST:"); display.print(highScore);
+
+    display.setCursor(4, 31);
+    display.print("FOOD");
+    display.drawRect(34, 31, 88, 7, SSD1306_WHITE);
+    display.fillRect(36, 33, (int)((hunger / 100.0f) * 84.0f), 3, SSD1306_WHITE);
+
+    display.setCursor(4, 42);
+    display.print("ENGY");
+    display.drawRect(34, 42, 88, 7, SSD1306_WHITE);
+    display.fillRect(36, 44, (int)((energy / 100.0f) * 84.0f), 3, SSD1306_WHITE);
+
+    display.setCursor(4, 54);
+    display.print("WiFi: ");
+    display.print(WiFi.softAPgetStationNum());
+    display.print(" phone(s)");
+  }
 }
 
 // -------- BUTTON & SENSOR HANDLERS --------
@@ -1586,17 +1762,6 @@ void handleSingleTap(unsigned long now) {
     shockActive = true;
     shockStartMs = now;
     startSweep(1500, 350, 10, 15);
-  } else if (currentMode == MODE_LDRLAB) {
-    if (ldrSubMode == 2) {
-      ldrLampColor = (ldrLampColor + 1) % 4;
-      startMelody(MEL_WINK, 2);
-    } else {
-      ldrFlips = 0;
-      ldrBpm = 0;
-      ldrMute = !ldrMute;
-      stopSound();
-      if (!ldrMute) startMelody(MEL_WINK, 2);
-    }
   } else if (currentMode == MODE_CLOCK) {
     if (clockEditField == 1) {
       adjustClockStep(1, 0);
@@ -1608,8 +1773,13 @@ void handleSingleTap(unsigned long now) {
       clockFace = (clockFace + 1) % 3;
       startSweep(800, 1250, 3, 12);
     }
-  } else if (currentMode == MODE_STATS) {
-    startDroidChat(5);
+  } else if (currentMode == MODE_FOCUS) {
+    focusRunning = !focusRunning;
+    focusLastTickMs = now;
+    startSweep(focusRunning ? 700 : 1100, focusRunning ? 1200 : 600, 3, 14);
+  } else if (currentMode == MODE_SIGN) {
+    signSubMode = (signSubMode + 1) % 2;
+    startSweep(850, 1200, 2, 12);
   }
 }
 
@@ -1641,6 +1811,10 @@ void handleDoubleTap(unsigned long now) {
     }
   } else if (currentMode == MODE_CLOCK) {
     clockEditField = (clockEditField + 1) % 3;
+    startMelody(MEL_WINK, 2);
+  } else if (currentMode == MODE_FOCUS) {
+    focusPreset = (focusPreset + 1) % 3;
+    resetFocusPreset();
     startMelody(MEL_WINK, 2);
   } else {
     handleSingleTap(now);
@@ -1686,10 +1860,305 @@ void updateButton(unsigned long now) {
   }
 }
 
+// -------- PHONE WEB DASHBOARD (HTML + REST API) --------
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RoboPet Remote</title>
+<style>
+  *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
+  body{margin:0;padding:14px;background:#0f172a;color:#f8fafc;max-width:520px;margin:auto}
+  h1{font-size:20px;margin:0 0 10px;display:flex;justify-content:space-between;align-items:center}
+  .pill{font-size:12px;background:#1e293b;border:1px solid #334155;padding:4px 9px;border-radius:99px;color:#38bdf8}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:12px;margin-bottom:12px}
+  .title{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:#94a3b8;margin:0 0 8px;font-weight:700}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+  button{background:#334155;color:#f8fafc;border:0;border-radius:8px;padding:10px 6px;font-size:13px;font-weight:600;cursor:pointer}
+  button:active{transform:scale(.97);background:#0284c7}
+  button.pri{background:#0284c7}
+  button.acc{background:#db2777}
+  button.grn{background:#059669}
+  .stats{display:flex;justify-content:space-between;font-size:13px;color:#cbd5e1;margin-bottom:6px}
+  .row{display:flex;gap:8px;align-items:center}
+  input[type=text]{flex:1;padding:9px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:14px}
+  input[type=color]{width:52px;height:38px;border:0;background:none;cursor:pointer}
+</style>
+</head>
+<body>
+  <h1>RoboPet Control <span id="modeBadge" class="pill">Loading...</span></h1>
+
+  <div class="card">
+    <div class="stats">
+      <span>LV <b id="lv">1</b> | Hearts <b id="hearts">0</b></span>
+      <span>Clock <b id="clk">--:--:--</b></span>
+    </div>
+    <div class="stats">
+      <span>IR: <b id="ir">-</b> | LDR: <b id="ldr">-</b></span>
+      <span>Best: <b id="best">0</b></span>
+    </div>
+    <button class="grn" style="width:100%" onclick="syncTime()">Sync Phone Time to Clock</button>
+  </div>
+
+  <div class="card">
+    <div class="title">Switch Mode</div>
+    <div class="grid">
+      <button class="pri" onclick="api('/api/mode?m=0')">1. Robo Pet</button>
+      <button onclick="api('/api/mode?m=1')">2. IR Scanner</button>
+      <button onclick="api('/api/mode?m=2')">3. LDR Light Lab</button>
+      <button onclick="api('/api/mode?m=3')">4. Cyber Matrix</button>
+      <button onclick="api('/api/mode?m=4')">5. Robo Dodger</button>
+      <button onclick="api('/api/mode?m=5')">6. Robo Clock</button>
+      <button onclick="api('/api/mode?m=6')">7. Focus Timer</button>
+      <button onclick="api('/api/mode?m=7')">8. Sign &amp; Stats</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="title">Remote Pet Puppeteer</div>
+    <div class="grid3">
+      <button class="acc" onclick="api('/api/act?a=treat')">Treat</button>
+      <button class="acc" onclick="api('/api/act?a=happy')">Pet ^ ^</button>
+      <button class="acc" onclick="api('/api/act?a=party')">Party!</button>
+      <button onclick="api('/api/act?a=swag')">Shades</button>
+      <button onclick="api('/api/act?a=laser')">Lasers</button>
+      <button onclick="api('/api/act?a=love')">Hearts</button>
+      <button onclick="api('/api/act?a=droid')">Droid</button>
+      <button onclick="api('/api/act?a=dizzy')">Woozy</button>
+      <button onclick="api('/api/act?a=yawn')">Yawn</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="title">Chiptune Jukebox (Buzzer + Dance)</div>
+    <div class="grid3">
+      <button onclick="api('/api/tune?t=mario')">Mario</button>
+      <button onclick="api('/api/tune?t=starwars')">Star Wars</button>
+      <button onclick="api('/api/tune?t=tetris')">Tetris</button>
+      <button onclick="api('/api/tune?t=nokia')">Nokia</button>
+      <button onclick="api('/api/tune?t=level')">Level Up</button>
+      <button onclick="api('/api/tune?t=stop')">Stop</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="title">RGB Light Studio</div>
+    <div class="row" style="margin-bottom:8px">
+      <input type="color" id="col" value="#00b4ff" onchange="setCol()">
+      <button style="flex:1" onclick="setCol()">Set Solid Color</button>
+      <button class="pri" onclick="api('/api/rgb?fx=auto')">Auto (Pet)</button>
+    </div>
+    <div class="grid3">
+      <button onclick="api('/api/rgb?fx=rainbow')">Rainbow</button>
+      <button onclick="api('/api/rgb?fx=breathe')">Breathe</button>
+      <button onclick="api('/api/rgb?fx=police')">Police</button>
+      <button onclick="api('/api/rgb?fx=candle')">Candle</button>
+      <button onclick="api('/api/rgb?fx=off')">RGB Off</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="title">OLED Desk Signboard</div>
+    <div class="row">
+      <input type="text" id="msg" maxlength="28" placeholder="CODING - DND">
+      <button class="pri" onclick="sendMsg()">Show</button>
+    </div>
+  </div>
+
+<script>
+function api(u){ fetch(u).then(()=>refresh()); }
+function setCol(){
+  let h = document.getElementById('col').value.substring(1);
+  let r = parseInt(h.substr(0,2),16), g = parseInt(h.substr(2,2),16), b = parseInt(h.substr(4,2),16);
+  api('/api/rgb?fx=solid&r='+r+'&g='+g+'&b='+b);
+}
+function sendMsg(){
+  let m = encodeURIComponent(document.getElementById('msg').value || 'ROBO PET');
+  api('/api/msg?t='+m);
+}
+function syncTime(){
+  let d = new Date();
+  api('/api/time?y='+d.getFullYear()+'&m='+d.getMonth()+'&d='+d.getDate()+'&hh='+d.getHours()+'&mm='+d.getMinutes()+'&ss='+d.getSeconds());
+}
+function refresh(){
+  fetch('/api/state').then(r=>r.json()).then(s=>{
+    document.getElementById('modeBadge').innerText = s.mode;
+    document.getElementById('lv').innerText = s.lv;
+    document.getElementById('hearts').innerText = s.love;
+    document.getElementById('clk').innerText = s.time;
+    document.getElementById('ir').innerText = s.ir ? 'DETECT' : 'CLEAR';
+    document.getElementById('ldr').innerText = s.ldr ? 'DARK' : 'BRIGHT';
+    document.getElementById('best').innerText = s.best;
+  }).catch(()=>{});
+}
+setInterval(refresh, 1200);
+refresh();
+</script>
+</body>
+</html>
+)rawliteral";
+
+const char* modeName(AppMode m) {
+  switch (m) {
+    case MODE_PET:     return "1. Robo Pet";
+    case MODE_SCANNER: return "2. IR Scanner";
+    case MODE_LDRLAB:  return "3. LDR Light Lab";
+    case MODE_MATRIX:  return "4. Cyber Matrix";
+    case MODE_GAME:    return "5. Robo Dodger";
+    case MODE_CLOCK:   return "6. Robo Clock";
+    case MODE_FOCUS:   return "7. Focus Timer";
+    case MODE_SIGN:    return "8. Sign & Stats";
+    default:           return "RoboPet";
+  }
+}
+
+void setupWebServer() {
+  server.on("/", []() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+
+  server.on("/api/state", []() {
+    time_t tNow = time(nullptr);
+    struct tm ti;
+    localtime_r(&tNow, &ti);
+    char tBuf[12];
+    snprintf(tBuf, sizeof(tBuf), "%02d:%02d:%02d", ti.tm_hour, ti.tm_min, ti.tm_sec);
+    int irDet = (digitalRead(IR_PIN) == IR_DETECTED) ? 1 : 0;
+    int ldrDrk = (digitalRead(LDR_PIN) == LDR_DARK_STATE) ? 1 : 0;
+
+    char json[220];
+    snprintf(json, sizeof(json),
+             "{\"mode\":\"%s\",\"lv\":%d,\"love\":%d,\"best\":%d,\"time\":\"%s\",\"ir\":%d,\"ldr\":%d}",
+             modeName(currentMode), petLevel, loveCount, highScore, tBuf, irDet, ldrDrk);
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/api/mode", []() {
+    if (server.hasArg("m")) {
+      int m = constrain(server.arg("m").toInt(), 0, MODE_COUNT - 1);
+      currentMode = (AppMode)m;
+      modeBannerUntil = millis() + 900;
+      curTrick = TRICK_NONE;
+      isPurring = false;
+      if (currentMode == MODE_GAME)    { isSleeping = false; resetGame(); }
+      if (currentMode == MODE_SCANNER) { isSleeping = false; scanAlarmActive = false; }
+      if (currentMode == MODE_LDRLAB)  { isSleeping = false; ldrInit = false; }
+      startSweep(700, 1300, 4, 12);
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/act", []() {
+    unsigned long now = millis();
+    currentMode = MODE_PET;
+    isSleeping = false;
+    curTrick = TRICK_NONE;
+    String a = server.arg("a");
+    if (a == "treat") {
+      grantLove(2); hunger = min(100.0f, hunger + 25.0f);
+      heartPulseUntil = now + 450; treatStartMs = now; treatUntil = now + 1800;
+      startMelody(MEL_TREAT, 4);
+    } else if (a == "happy") {
+      grantLove(1); heartPulseUntil = now + 450; happyUntil = now + 1900;
+      startDroidChat(5);
+    } else if (a == "party") {
+      partyUntil = now + 2600; resetStars(); startMelody(MEL_PARTY, 6);
+    } else if (a == "swag") {
+      swagStartMs = now; swagUntil = now + 2800; startMelody(MEL_SWAG, 5);
+    } else if (a == "laser") {
+      curTrick = TRICK_LASER; trickStartMs = now; trickEndMs = now + 2300;
+      startSweep(2200, 280, 12, 16);
+    } else if (a == "love") {
+      curTrick = TRICK_LOVE; trickStartMs = now; trickEndMs = now + 2500;
+      startDroidChat(5);
+    } else if (a == "droid") {
+      curTrick = TRICK_DROID; trickStartMs = now; trickEndMs = now + 2300;
+      startDroidChat(8);
+    } else if (a == "dizzy") {
+      curTrick = TRICK_DIZZY; trickStartMs = now; trickEndMs = now + 2400;
+      startSweep(500, 1200, 8, 22);
+    } else if (a == "yawn") {
+      curTrick = TRICK_YAWN; trickStartMs = now; trickEndMs = now + 2400;
+      startMelody(MEL_SLEEP, 3);
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/tune", []() {
+    String t = server.arg("t");
+    unsigned long now = millis();
+    if (t == "stop") {
+      stopSound();
+      danceUntil = 0;
+    } else {
+      currentMode = MODE_PET;
+      isSleeping = false;
+      if (t == "mario")         { startMelody(MEL_MARIO, 11);    danceUntil = now + 2000; }
+      else if (t == "starwars") { startMelody(MEL_IMPERIAL, 9);  danceUntil = now + 2800; }
+      else if (t == "tetris")   { startMelody(MEL_TETRIS, 13);   danceUntil = now + 2500; }
+      else if (t == "nokia")    { startMelody(MEL_NOKIA, 13);    danceUntil = now + 2800; }
+      else if (t == "level")    { startMelody(MEL_LEVELUP, 5);   danceUntil = now + 1000; }
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/rgb", []() {
+    String fx = server.arg("fx");
+    if (fx == "auto")         rgbOverride = RGB_AUTO;
+    else if (fx == "solid") {
+      rgbOverride = RGB_SOLID;
+      customR = constrain(server.arg("r").toInt(), 0, 255);
+      customG = constrain(server.arg("g").toInt(), 0, 255);
+      customB = constrain(server.arg("b").toInt(), 0, 255);
+    }
+    else if (fx == "rainbow") rgbOverride = RGB_RAINBOW;
+    else if (fx == "breathe") rgbOverride = RGB_BREATHE;
+    else if (fx == "police")  rgbOverride = RGB_POLICE;
+    else if (fx == "candle")  rgbOverride = RGB_CANDLE;
+    else if (fx == "off")     rgbOverride = RGB_OFF;
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/msg", []() {
+    if (server.hasArg("t")) {
+      deskMsg = server.arg("t");
+      deskMsg.trim();
+      if (deskMsg.length() == 0) deskMsg = "ROBO PET";
+      currentMode = MODE_SIGN;
+      signSubMode = 0;
+      startMelody(MEL_CHIME, 2);
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/time", []() {
+    int y = server.arg("y").toInt();
+    int m = server.arg("m").toInt();
+    int d = server.arg("d").toInt();
+    int hh = server.arg("hh").toInt();
+    int mm = server.arg("mm").toInt();
+    int ss = server.arg("ss").toInt();
+    setClockFull(y, m, d, hh, mm, ss);
+    currentMode = MODE_CLOCK;
+    clockFlashUntil = millis() + 1200;
+    startMelody(MEL_CHIME, 2);
+    server.send(200, "text/plain", "OK");
+  });
+
+  // Captive portal redirect to dashboard
+  server.onNotFound([]() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+
+  server.begin();
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== ESP32 Animated Desk Pet PRO + Clock ===");
+  Serial.println("\n=== ESP32 Animated Desk Pet ULTIMATE + WiFi Remote ===");
 
   pinMode(IR_PIN, INPUT);
   pinMode(LDR_PIN, INPUT);
@@ -1699,11 +2168,21 @@ void setup() {
   ledcWriteTone(BUZZER_PIN, 0);
 
   initClockFromCompileTime();
+
   if (strlen(WIFI_SSID) > 0) {
+    WiFi.mode(WIFI_AP_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     configTime(GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
-    wifiSyncStarted = true;
+  } else {
+    WiFi.mode(WIFI_AP);
   }
+  WiFi.softAP(AP_SSID, AP_PASS);
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  setupWebServer();
+  Serial.print("WiFi AP Ready: ");
+  Serial.print(AP_SSID);
+  Serial.print(" | IP: ");
+  Serial.println(WiFi.softAPIP());
 
   prefs.begin("deskpet", false);
   loveCount = prefs.getInt("love", 0);
@@ -1737,6 +2216,8 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  dnsServer.processNextRequest();
+  server.handleClient();
   updateSound(now);
   updateButton(now);
   processSerialCommands();
@@ -1780,22 +2261,23 @@ void loop() {
       }
       ldrPrevDark = darkNow;
     }
-    if (ldrBpm > 0 && (now - ldrLastDarkEdgeMs > 4500)) {
-      ldrBpm = 0;
-    }
+    if (ldrBpm > 0 && (now - ldrLastDarkEdgeMs > 4500)) ldrBpm = 0;
   }
+
   if (darkNow != lastDarkSample) {
     lastDarkSample = darkNow;
     darkChangeMs = now;
   }
-  if (currentMode != MODE_GAME && currentMode != MODE_SCANNER && currentMode != MODE_LDRLAB && now - darkChangeMs > 250) {
+  if (currentMode != MODE_GAME && currentMode != MODE_SCANNER &&
+      currentMode != MODE_LDRLAB && currentMode != MODE_FOCUS &&
+      now - darkChangeMs > 250) {
     if (!isSleeping && darkNow) {
       isSleeping = true;
       curTrick = TRICK_NONE;
-      if (currentMode != MODE_CLOCK) startMelody(MEL_SLEEP, 3);
+      if (currentMode != MODE_CLOCK && currentMode != MODE_SIGN) startMelody(MEL_SLEEP, 3);
     } else if (isSleeping && !darkNow) {
       isSleeping = false;
-      if (currentMode != MODE_CLOCK) {
+      if (currentMode != MODE_CLOCK && currentMode != MODE_SIGN) {
         wakeUntil = now + 1100;
         startMelody(MEL_WAKE, 3);
       }
@@ -1818,10 +2300,6 @@ void loop() {
       } else if (!scanMute) {
         startSweep(950, 1750, 4, 14);
       }
-    } else if (currentMode == MODE_MATRIX) {
-      shockActive = true;
-      shockStartMs = now;
-      startSweep(1500, 350, 10, 15);
     } else if (currentMode == MODE_LDRLAB) {
       if (ldrSubMode == 2) {
         ldrLampColor = (ldrLampColor + 1) % 4;
@@ -1830,11 +2308,18 @@ void loop() {
         ldrMute = !ldrMute;
         if (!ldrMute) startMelody(MEL_WINK, 2);
       }
+    } else if (currentMode == MODE_MATRIX) {
+      shockActive = true;
+      shockStartMs = now;
+      startSweep(1500, 350, 10, 15);
     } else if (currentMode == MODE_CLOCK) {
-      // Wave hand in Clock Mode -> toggle 12H/24H + chime + brief nightlight flash!
       clockUse24H = !clockUse24H;
       clockFlashUntil = now + 1200;
       startMelody(MEL_CHIME, 2);
+    } else if (currentMode == MODE_FOCUS) {
+      focusRunning = !focusRunning;
+      focusLastTickMs = now;
+      startSweep(focusRunning ? 700 : 1100, focusRunning ? 1200 : 600, 3, 14);
     } else if (currentMode == MODE_PET && now - lastPetMs > 1600) {
       lastPetMs = now;
       grantLove(1);
@@ -1858,9 +2343,7 @@ void loop() {
       startSweep(750, 1850, 10, 20);
     }
   } else if (!irNow && irWasActive) {
-    if (currentMode == MODE_SCANNER) {
-      scanLastDurMs = now - irActiveSince;
-    }
+    if (currentMode == MODE_SCANNER) scanLastDurMs = now - irActiveSince;
     irWasActive = false;
     isPurring = false;
   }
@@ -1873,11 +2356,12 @@ void loop() {
     time_t tNow = time(nullptr);
     struct tm ti;
     localtime_r(&tNow, &ti);
-    Serial.printf("OLED: %s | Time: %02d:%02d:%02d | LDR: %d | IR: %d | BTN: %d | Mode: %d\n",
+    Serial.printf("OLED: %s | Time: %02d:%02d:%02d | LDR: %d | IR: %d | BTN: %d | Mode: %d | AP Clients: %d\n",
                   oledReady ? "OK" : "NOT_FOUND",
                   ti.tm_hour, ti.tm_min, ti.tm_sec,
                   digitalRead(LDR_PIN), digitalRead(IR_PIN),
-                  digitalRead(BTN_PIN), (int)currentMode);
+                  digitalRead(BTN_PIN), (int)currentMode,
+                  WiFi.softAPgetStationNum());
   }
 
   // 5. Render current frame
@@ -1896,11 +2380,15 @@ void loop() {
     renderGameMode(now);
   } else if (currentMode == MODE_CLOCK) {
     renderClockMode(now);
-  } else if (currentMode == MODE_STATS) {
-    renderStatsMode(now);
+  } else if (currentMode == MODE_FOCUS) {
+    renderFocusMode(now);
+  } else if (currentMode == MODE_SIGN) {
+    renderSignAndStatsMode(now);
   } else {
     if (now < levelUpUntil) {
       renderLevelUpScene(now);
+    } else if (now < danceUntil) {
+      renderDanceScene(now);
     } else if (now < partyUntil) {
       renderPartyScene(now);
     } else if (now < swagUntil) {
@@ -1921,6 +2409,8 @@ void loop() {
       setRGB(0, 180, 255);
     }
   }
+
+  if (rgbOverride != RGB_AUTO) updateRgbOverride(now);
 
   if (oledReady) display.display();
   delay(16);
