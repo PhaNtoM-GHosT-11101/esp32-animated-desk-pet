@@ -1,6 +1,7 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <Preferences.h>
 #include <math.h>
 
 // -------- OLED SCREEN --------
@@ -23,51 +24,128 @@ const int  IR_DETECTED      = LOW;    // Change to HIGH if your IR sensor trigge
 const int  LDR_DARK_STATE   = HIGH;   // Change to LOW if your LDR sleeps in light & wakes in dark
 const bool RGB_COMMON_ANODE = false;  // Change to true if your RGB module's 4th pin is + (3.3V)
 
-// -------- NON-BLOCKING MELODY ENGINE --------
+// -------- PERSISTENT STORAGE --------
+Preferences prefs;
+bool prefsDirty = false;
+unsigned long lastSaveMs = 0;
+
+// -------- MODES & PET STATS --------
+enum AppMode {
+  MODE_PET = 0,
+  MODE_MATRIX,
+  MODE_GAME,
+  MODE_STATS,
+  MODE_COUNT
+};
+
+AppMode currentMode = MODE_PET;
+unsigned long modeBannerUntil = 0;
+
+int loveCount  = 0;
+int highScore  = 0;
+int petLevel   = 1;
+int petXP      = 0;
+float hunger   = 90.0f;  // 0 = starving, 100 = full
+float energy   = 95.0f;  // 0 = exhausted, 100 = rested
+
+// -------- NON-BLOCKING SOUND & SYNTH ENGINE --------
 struct Note {
   uint16_t freq;
   uint16_t ms;
 };
 
-const Note MEL_WAKE[]  = {{523, 75}, {784, 85}, {1047, 130}};
-const Note MEL_SLEEP[] = {{659, 130}, {523, 220}};
-const Note MEL_HAPPY[] = {{1047, 65}, {1319, 65}, {1568, 110}};
-const Note MEL_TREAT[] = {{988, 60}, {1319, 65}, {1568, 65}, {2093, 140}};
-const Note MEL_PARTY[] = {{1047, 70}, {1319, 70}, {1568, 70}, {2093, 95}, {1568, 70}, {2093, 180}};
-const Note MEL_WINK[]  = {{1319, 45}, {1760, 75}};
+const Note MEL_WAKE[]     = {{523, 65}, {784, 75}, {1047, 120}};
+const Note MEL_SLEEP[]    = {{659, 120}, {523, 180}, {392, 220}};
+const Note MEL_TREAT[]    = {{988, 55}, {1319, 60}, {1568, 60}, {2093, 130}};
+const Note MEL_PARTY[]    = {{1047, 65}, {1319, 65}, {1568, 65}, {2093, 90}, {1568, 65}, {2093, 170}};
+const Note MEL_LEVELUP[]  = {{784, 65}, {988, 65}, {1175, 65}, {1568, 85}, {1976, 180}};
+const Note MEL_SWAG[]     = {{330, 80}, {330, 80}, {392, 80}, {440, 140}, {392, 110}};
+const Note MEL_WINK[]     = {{1319, 45}, {1760, 75}};
+const Note MEL_GAMEOVER[] = {{494, 95}, {440, 95}, {392, 95}, {262, 240}};
 
-enum MelodyState { MEL_IDLE, MEL_PLAYING, MEL_GAP };
-MelodyState melState = MEL_IDLE;
-const Note* curMelody = nullptr;
-int curMelodyLen = 0;
-int curNoteIdx = 0;
-unsigned long melTimerMs = 0;
+enum SoundKind { SND_NONE, SND_MELODY, SND_SWEEP, SND_DROID };
+SoundKind sndKind = SND_NONE;
 
-void startMelody(const Note* notes, int len) {
-  curMelody = notes;
-  curMelodyLen = len;
-  curNoteIdx = 0;
-  melState = MEL_PLAYING;
-  ledcWriteTone(BUZZER_PIN, curMelody[0].freq);
-  melTimerMs = millis() + curMelody[0].ms;
+// Melody playback state
+const Note* curMel = nullptr;
+int curMelLen = 0, curMelIdx = 0;
+bool melInGap = false;
+unsigned long sndTimerMs = 0;
+
+// Frequency sweep / Wall-E droid chatter state
+float sweepFreq = 0, sweepStep = 0;
+int sweepStepsLeft = 0;
+uint16_t sweepStepMs = 15;
+int droidLeft = 0;
+
+void stopSound() {
+  sndKind = SND_NONE;
+  ledcWriteTone(BUZZER_PIN, 0);
 }
 
-void updateMelody(unsigned long now) {
-  if (melState == MEL_IDLE || now < melTimerMs) return;
+void startMelody(const Note* notes, int len) {
+  curMel = notes;
+  curMelLen = len;
+  curMelIdx = 0;
+  melInGap = false;
+  sndKind = SND_MELODY;
+  ledcWriteTone(BUZZER_PIN, curMel[0].freq);
+  sndTimerMs = millis() + curMel[0].ms;
+}
 
-  if (melState == MEL_PLAYING) {
-    ledcWriteTone(BUZZER_PIN, 0);
-    curNoteIdx++;
-    if (curNoteIdx >= curMelodyLen) {
-      melState = MEL_IDLE;
+void startSweep(float fStart, float fEnd, int steps, uint16_t stepMs) {
+  sndKind = SND_SWEEP;
+  sweepFreq = fStart;
+  sweepStepsLeft = steps;
+  sweepStep = (fEnd - fStart) / (float)steps;
+  sweepStepMs = stepMs;
+  ledcWriteTone(BUZZER_PIN, (uint32_t)sweepFreq);
+  sndTimerMs = millis() + stepMs;
+}
+
+void startDroidChat(int chirps) {
+  sndKind = SND_DROID;
+  droidLeft = chirps;
+  sndTimerMs = 0;
+}
+
+void updateSound(unsigned long now) {
+  if (sndKind == SND_NONE || now < sndTimerMs) return;
+
+  if (sndKind == SND_MELODY) {
+    if (!melInGap) {
+      ledcWriteTone(BUZZER_PIN, 0);
+      curMelIdx++;
+      if (curMelIdx >= curMelLen) {
+        sndKind = SND_NONE;
+      } else {
+        melInGap = true;
+        sndTimerMs = now + 15;
+      }
     } else {
-      melState = MEL_GAP;
-      melTimerMs = now + 16;
+      melInGap = false;
+      ledcWriteTone(BUZZER_PIN, curMel[curMelIdx].freq);
+      sndTimerMs = now + curMel[curMelIdx].ms;
     }
-  } else if (melState == MEL_GAP) {
-    melState = MEL_PLAYING;
-    ledcWriteTone(BUZZER_PIN, curMelody[curNoteIdx].freq);
-    melTimerMs = now + curMelody[curNoteIdx].ms;
+  } else if (sndKind == SND_SWEEP) {
+    sweepStepsLeft--;
+    if (sweepStepsLeft <= 0) {
+      stopSound();
+    } else {
+      sweepFreq += sweepStep;
+      if (sweepFreq < 60) sweepFreq = 60;
+      ledcWriteTone(BUZZER_PIN, (uint32_t)sweepFreq);
+      sndTimerMs = now + sweepStepMs;
+    }
+  } else if (sndKind == SND_DROID) {
+    if (droidLeft <= 0) {
+      stopSound();
+    } else {
+      droidLeft--;
+      int f = random(750, 2100);
+      ledcWriteTone(BUZZER_PIN, f);
+      sndTimerMs = now + random(24, 52);
+    }
   }
 }
 
@@ -78,12 +156,11 @@ void setRGB(int r, int g, int b) {
     g = 255 - g;
     b = 255 - b;
   }
-  analogWrite(RGB_R_PIN, r);
-  analogWrite(RGB_G_PIN, g);
-  analogWrite(RGB_B_PIN, b);
+  analogWrite(RGB_R_PIN, constrain(r, 0, 255));
+  analogWrite(RGB_G_PIN, constrain(g, 0, 255));
+  analogWrite(RGB_B_PIN, constrain(b, 0, 255));
 }
 
-// Smooth rainbow color wheel (hue: 0..255, brightness: 0..255)
 void setRainbowRGB(uint8_t hue, uint8_t bright) {
   uint8_t region = hue / 43;
   uint8_t rem = (hue - (region * 43)) * 6;
@@ -99,17 +176,19 @@ void setRainbowRGB(uint8_t hue, uint8_t bright) {
   }
 }
 
-// -------- PET STATE & ANIMATION TIMERS --------
+// -------- PET ANIMATION & INTERACTION STATE --------
 enum IdleTrick {
   TRICK_NONE = 0,
   TRICK_WINK,
   TRICK_LOVE,
   TRICK_CURIOUS,
   TRICK_DIZZY,
-  TRICK_YAWN
+  TRICK_YAWN,
+  TRICK_SWAG,
+  TRICK_LASER,
+  TRICK_DROID
 };
 
-int loveCount = 0;
 bool isSleeping = false;
 bool lastDarkSample = false;
 unsigned long darkChangeMs    = 0;
@@ -118,10 +197,26 @@ unsigned long treatUntil      = 0;
 unsigned long treatStartMs    = 0;
 unsigned long wakeUntil       = 0;
 unsigned long partyUntil      = 0;
+unsigned long levelUpUntil    = 0;
+unsigned long swagUntil       = 0;
+unsigned long swagStartMs     = 0;
+unsigned long purrStartMs     = 0;
+bool isPurring                = false;
 unsigned long heartPulseUntil = 0;
 unsigned long lastPetMs       = 0;
-unsigned long lastBtnMs       = 0;
+unsigned long lastStatTickMs  = 0;
 unsigned long lastPrintMs     = 0;
+
+// IR edge tracking
+bool irWasActive = false;
+unsigned long irActiveSince = 0;
+
+// Button state machine (Short / Double / Long press)
+bool btnWasDown = false;
+bool btnLongHandled = false;
+unsigned long btnDownMs = 0;
+unsigned long lastTapUpMs = 0;
+bool pendingSingleTap = false;
 
 // Smooth idle eye motion
 float curLookX = 0, targetLookX = 0;
@@ -131,13 +226,80 @@ unsigned long nextBlinkMs = 2000;
 unsigned long blinkEndMs  = 0;
 int doubleBlinkPending    = 0;
 
-// Idle spontaneous tricks
+// Idle tricks
 IdleTrick curTrick = TRICK_NONE;
 unsigned long trickStartMs = 0;
 unsigned long trickEndMs   = 0;
-unsigned long nextTrickMs  = 6500;
+unsigned long nextTrickMs  = 5500;
+int nextSwagCycle          = 0;
 
-// -------- OLED DRAWING HELPERS --------
+// -------- CYBER MATRIX & SHOCKWAVE STATE --------
+const int MATRIX_COLS = 21;
+int matrixY[MATRIX_COLS];
+int matrixSpeed[MATRIX_COLS];
+int matrixLen[MATRIX_COLS];
+bool shockActive = false;
+unsigned long shockStartMs = 0;
+
+// -------- STARFIELD PARTICLES (For Party / Level Up) --------
+struct Star { float x, y, vx, vy; };
+const int NUM_STARS = 18;
+Star stars[NUM_STARS];
+
+void resetStars() {
+  for (int i = 0; i < NUM_STARS; i++) {
+    float ang = (random(0, 360)) * 0.01745f;
+    float spd = 0.8f + (random(10, 32) * 0.1f);
+    stars[i] = {64.0f, 39.0f, cos(ang) * spd, sin(ang) * spd};
+  }
+}
+
+// -------- MINI ARCADE GAME ("ROBO DODGER") --------
+float playerY = 48.0f;
+float playerVy = 0.0f;
+bool playerOnGround = true;
+struct Obstacle {
+  float x;
+  int type; // 0 = ground spike, 1 = tall spike, 2 = flying drone
+  bool passed;
+  bool active;
+};
+const int MAX_OBS = 3;
+Obstacle obs[MAX_OBS];
+int gameScore = 0;
+bool gameOver = false;
+bool newBest = false;
+unsigned long gameOverMs = 0;
+unsigned long nextSpawnMs = 0;
+unsigned long gameFlashGreenUntil = 0;
+
+void resetGame() {
+  playerY = 48.0f;
+  playerVy = 0.0f;
+  playerOnGround = true;
+  gameScore = 0;
+  gameOver = false;
+  newBest = false;
+  nextSpawnMs = millis() + 900;
+  for (int i = 0; i < MAX_OBS; i++) obs[i].active = false;
+}
+
+void triggerJump() {
+  if (gameOver) {
+    if (millis() - gameOverMs > 700) {
+      resetGame();
+      startSweep(500, 1100, 6, 12);
+    }
+    return;
+  }
+  if (playerOnGround) {
+    playerVy = -5.1f;
+    playerOnGround = false;
+    startSweep(420, 1050, 5, 14);
+  }
+}
+
+// -------- OLED PRIMITIVES --------
 bool i2cDevicePresent(uint8_t addr) {
   Wire.beginTransmission(addr);
   return (Wire.endTransmission() == 0);
@@ -170,11 +332,11 @@ void drawBigHeart(int cx, int cy, int r) {
 void drawTopBar(const char* statusText, unsigned long now) {
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(4, 4);
+  display.setCursor(3, 4);
   display.print(statusText);
 
-  drawMiniHeart(95, 4, now < heartPulseUntil);
-  display.setCursor(106, 4);
+  drawMiniHeart(93, 4, now < heartPulseUntil);
+  display.setCursor(104, 4);
   display.print(loveCount);
   display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
 }
@@ -199,8 +361,19 @@ void drawSleepEye(int cx, int cy) {
   display.fillRect(cx - 15, cy - 17, 30, 15, SSD1306_BLACK);
 }
 
+void drawSadPuppyEye(int cx, int cy, bool leftSide) {
+  display.fillRoundRect(cx - 13, cy - 10, 26, 22, 7, SSD1306_WHITE);
+  // Slanted sad brow cutout
+  if (leftSide) {
+    display.fillTriangle(cx - 14, cy - 12, cx + 14, cy - 12, cx - 14, cy - 2, SSD1306_BLACK);
+  } else {
+    display.fillTriangle(cx - 14, cy - 12, cx + 14, cy - 12, cx + 14, cy - 2, SSD1306_BLACK);
+  }
+  display.fillCircle(cx, cy + 3, 4, SSD1306_BLACK);
+  display.fillCircle(cx - 1, cy + 2, 1, SSD1306_WHITE); // eye shine
+}
+
 void drawBlushCheeks() {
-  // Cute blushing diagonal lines below both eyes
   for (int i = 0; i < 3; i++) {
     int lx = 20 + i * 5;
     int rx = 98 + i * 5;
@@ -228,19 +401,142 @@ void drawCuteMouth(int cx, int cy, bool openChomp) {
   }
 }
 
-// -------- INDIVIDUAL ANIMATION SCENES --------
+void drawSunglasses(int yTop, int gleamOffset) {
+  // Bridge & arms
+  display.fillRect(16, yTop + 3, 96, 4, SSD1306_WHITE);
+  // Left & Right thick lenses
+  display.fillRoundRect(22, yTop, 36, 20, 4, SSD1306_WHITE);
+  display.fillRoundRect(70, yTop, 36, 20, 4, SSD1306_WHITE);
+  // Inner dark tint
+  display.fillRoundRect(25, yTop + 3, 30, 14, 2, SSD1306_BLACK);
+  display.fillRoundRect(73, yTop + 3, 30, 14, 2, SSD1306_BLACK);
+  // Animated diagonal white shine sweep across lenses!
+  if (gleamOffset >= 0 && gleamOffset < 36) {
+    int gx1 = 26 + gleamOffset;
+    if (gx1 < 54) display.drawLine(gx1, yTop + 15, gx1 + 5, yTop + 4, SSD1306_WHITE);
+    int gx2 = 74 + gleamOffset;
+    if (gx2 < 102) display.drawLine(gx2, yTop + 15, gx2 + 5, yTop + 4, SSD1306_WHITE);
+  }
+}
+
+void updateAndDrawWarpStars() {
+  for (int i = 0; i < NUM_STARS; i++) {
+    stars[i].x += stars[i].vx;
+    stars[i].y += stars[i].vy;
+    if (stars[i].x < 2 || stars[i].x > 125 || stars[i].y < 17 || stars[i].y > 62) {
+      float ang = (random(0, 360)) * 0.01745f;
+      float spd = 1.0f + (random(10, 32) * 0.1f);
+      stars[i] = {64.0f, 39.0f, cos(ang) * spd, sin(ang) * spd};
+    }
+    int px = (int)stars[i].x;
+    int py = (int)stars[i].y;
+    display.drawLine(px, py, px - (int)(stars[i].vx * 1.4f), py - (int)(stars[i].vy * 1.4f), SSD1306_WHITE);
+  }
+}
+
+// -------- PET AWARD & SAVE HELPERS --------
+void grantLove(int xpGain) {
+  loveCount++;
+  petXP += xpGain;
+  if (petXP >= petLevel * 5) {
+    petXP = 0;
+    petLevel++;
+    levelUpUntil = millis() + 2600;
+    resetStars();
+    startMelody(MEL_LEVELUP, 5);
+  }
+  prefsDirty = true;
+}
+
+void saveProgressIfNeeded(unsigned long now) {
+  if (!prefsDirty) return;
+  if (now - lastSaveMs < 10000) return;
+  lastSaveMs = now;
+  prefsDirty = false;
+  prefs.putInt("love", loveCount);
+  prefs.putInt("best", highScore);
+  prefs.putInt("lvl", petLevel);
+  prefs.putInt("xp", petXP);
+}
+
+// -------- SCENE RENDERERS --------
 void renderBootIntro() {
   if (!oledReady) return;
-  for (int step = 0; step <= 14; step++) {
-    updateMelody(millis());
+  resetStars();
+  for (int step = 0; step <= 18; step++) {
+    updateSound(millis());
     display.clearDisplay();
-    drawTopBar("WAKING UP...", 0);
-    int h = 4 + step * 2;
-    if (h > 28) h = 28;
+    drawTopBar("BOOTING PET", 0);
+    updateAndDrawWarpStars();
+    int h = 4 + (step * 24) / 18;
     drawNormalEye(40, 39, 28, h, false);
     drawNormalEye(88, 39, 28, h, false);
     display.display();
-    delay(28);
+    delay(24);
+  }
+}
+
+void renderModeBanner(unsigned long now) {
+  setRainbowRGB((now / 5) & 255, 220);
+  if (!oledReady) return;
+  display.fillRoundRect(8, 12, 112, 42, 7, SSD1306_WHITE);
+  display.fillRoundRect(11, 15, 106, 36, 5, SSD1306_BLACK);
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(32, 21);
+  display.print("SWITCHED TO:");
+  display.setCursor(20, 36);
+  if (currentMode == MODE_PET)    display.print("1. ROBO PET");
+  if (currentMode == MODE_MATRIX) display.print("2. CYBER MATRIX");
+  if (currentMode == MODE_GAME)   display.print("3. ROBO DODGER!");
+  if (currentMode == MODE_STATS)  display.print("4. PET STATUS");
+}
+
+void renderLevelUpScene(unsigned long now) {
+  setRainbowRGB((now / 3) & 255, 255);
+  if (!oledReady) return;
+  drawTopBar("LEVEL UP!!", now);
+  updateAndDrawWarpStars();
+  display.fillRoundRect(24, 24, 80, 30, 6, SSD1306_BLACK);
+  display.drawRoundRect(24, 24, 80, 30, 6, SSD1306_WHITE);
+  display.setTextSize(2);
+  display.setCursor(36, 32);
+  display.print("LV ");
+  display.print(petLevel);
+}
+
+void renderSwagScene(unsigned long now) {
+  setRainbowRGB(((now / 8) + 128) & 255, 230);
+  if (!oledReady) return;
+  drawTopBar("DEAL WITH IT!", now);
+  unsigned long el = now - swagStartMs;
+  drawNormalEye(40, 41, 26, 22, false);
+  drawNormalEye(88, 41, 26, 22, false);
+
+  int glassesY = 16 + (int)(el / 16);
+  if (glassesY > 30) glassesY = 30;
+  int gleam = (glassesY == 30) ? (int)(((el - 224) / 14) % 45) : -1;
+  drawSunglasses(glassesY, gleam);
+  // Smirk
+  display.drawLine(56, 56, 66, 56, SSD1306_WHITE);
+  display.drawLine(66, 56, 72, 53, SSD1306_WHITE);
+}
+
+void renderPurrScene(unsigned long now) {
+  uint8_t pulse = 130 + (uint8_t)(sin(now * 0.018) * 110.0);
+  setRGB(pulse, 45, 25); // Cozy purr coral glow
+  if (!oledReady) return;
+  drawTopBar("PURRRRR.. ♥", now);
+  int vibX = ((now / 45) % 2) ? 1 : -1;
+  drawHappyEye(40 + vibX, 41);
+  drawHappyEye(88 + vibX, 41);
+  drawBlushCheeks();
+  drawCuteMouth(64, 53, false);
+  // Floating big hearts
+  for (int i = 0; i < 4; i++) {
+    int hx = 10 + i * 32;
+    int hy = 57 - (((now / 26) + i * 11) % 37);
+    drawMiniHeart(hx, hy, true);
   }
 }
 
@@ -248,8 +544,9 @@ void renderPartyScene(unsigned long now) {
   setRainbowRGB((now / 4) & 255, 255);
   if (!oledReady) return;
   drawTopBar("PARTY!! :D", now);
+  updateAndDrawWarpStars();
   int bounce = (int)(sin(now * 0.020) * 5.0);
-  if ((now / 160) % 2 == 0) {
+  if ((now / 150) % 2 == 0) {
     drawHappyEye(40, 39 + bounce);
     drawHappyEye(88, 39 - bounce);
   } else {
@@ -257,17 +554,6 @@ void renderPartyScene(unsigned long now) {
     drawStar(88, 39 - bounce, 12);
   }
   drawCuteMouth(64, 52 + (bounce / 2), true);
-
-  // Twinkling confetti around screen (staying below top bar y=15)
-  for (int i = 0; i < 6; i++) {
-    int sx = (10 + i * 21 + (now / 40) * (i % 2 ? 1 : -1)) % 120 + 4;
-    int sy = 19 + ((i * 11 + now / 30) % 41);
-    if ((i + (now / 120)) % 2 == 0) {
-      display.fillRect(sx, sy, 3, 3, SSD1306_WHITE);
-    } else {
-      display.drawPixel(sx, sy, SSD1306_WHITE);
-    }
-  }
 }
 
 void renderTreatScene(unsigned long now) {
@@ -277,13 +563,11 @@ void renderTreatScene(unsigned long now) {
   unsigned long elapsed = now - treatStartMs;
 
   if (elapsed < 340) {
-    // Phase 1: Excited big sparkle eyes!
     int arm = 10 + ((elapsed / 70) % 4);
     drawStar(40, 38, arm);
     drawStar(88, 38, arm);
     drawCuteMouth(64, 53, true);
   } else {
-    // Phase 2: Happy > < chomping eyes + mouth!
     int bounce = (int)(sin(now * 0.022) * 2.0);
     for (int t = 0; t < 3; t++) {
       display.drawLine(28, 30 + t + bounce, 46, 39 + t + bounce, SSD1306_WHITE);
@@ -294,7 +578,6 @@ void renderTreatScene(unsigned long now) {
     bool chomp = ((now / 140) % 2) == 0;
     drawCuteMouth(64, 51, chomp);
 
-    // Floating happy sparkles
     int y1 = 58 - ((elapsed / 22) % 36);
     int y2 = 58 - (((elapsed + 400) / 22) % 36);
     display.fillCircle(14, y1, 2, SSD1306_WHITE);
@@ -313,7 +596,6 @@ void renderHappyScene(unsigned long now) {
   drawBlushCheeks();
   drawCuteMouth(64, 52 + (bounce / 2), false);
 
-  // 3 floating hearts rising cleanly inside y=19..58
   for (int i = 0; i < 3; i++) {
     int hx = (i == 0) ? 12 : (i == 1 ? 62 : 110);
     int hy = 56 - (((now / 28) + i * 14) % 36);
@@ -334,7 +616,6 @@ void renderWakeScene(unsigned long now) {
 }
 
 void renderSleepScene(unsigned long now) {
-  // Soft breathing blue nightlight
   int glow = 18 + (int)(sin(now * 0.0028) * 14.0);
   setRGB(0, 0, glow);
   if (!oledReady) return;
@@ -344,7 +625,6 @@ void renderSleepScene(unsigned long now) {
   drawSleepEye(40, 42 + breath);
   drawSleepEye(88, 42 + breath);
 
-  // 3 drifting Zzz letters rising gently
   display.setTextColor(SSD1306_WHITE);
   for (int i = 0; i < 3; i++) {
     unsigned long phase = (now / 38 + i * 14) % 34;
@@ -358,27 +638,58 @@ void renderSleepScene(unsigned long now) {
   }
 }
 
+void triggerNextSwagOrTrick() {
+  // Cycle cool show-off tricks on double-tap!
+  nextSwagCycle = (nextSwagCycle + 1) % 4;
+  if (nextSwagCycle == 0) {
+    swagStartMs = millis();
+    swagUntil = swagStartMs + 2800;
+    startMelody(MEL_SWAG, 5);
+  } else if (nextSwagCycle == 1) {
+    curTrick = TRICK_LASER;
+    trickStartMs = millis();
+    trickEndMs = trickStartMs + 2200;
+    startSweep(2200, 280, 12, 16);
+  } else if (nextSwagCycle == 2) {
+    curTrick = TRICK_LOVE;
+    trickStartMs = millis();
+    trickEndMs = trickStartMs + 2400;
+    startDroidChat(5);
+  } else {
+    curTrick = TRICK_DROID;
+    trickStartMs = millis();
+    trickEndMs = trickStartMs + 2200;
+    startDroidChat(8);
+  }
+}
+
 void renderIdleOrTrick(unsigned long now) {
-  // End trick when finished
   if (curTrick != TRICK_NONE && now >= trickEndMs) {
     curTrick = TRICK_NONE;
-    nextTrickMs = now + random(6500, 11500);
+    nextTrickMs = now + random(6000, 10500);
   }
 
-  // Start a random spontaneous trick
   if (curTrick == TRICK_NONE && now >= nextTrickMs) {
-    curTrick = (IdleTrick)random(1, 6);
+    int pick = random(1, 9);
+    curTrick = (IdleTrick)pick;
     trickStartMs = now;
-    trickEndMs = now + (curTrick == TRICK_YAWN ? 2500 : 2200);
-    if (curTrick == TRICK_WINK) {
-      startMelody(MEL_WINK, 2);
+    trickEndMs = now + 2300;
+    if (curTrick == TRICK_WINK)   startMelody(MEL_WINK, 2);
+    if (curTrick == TRICK_SWAG) {
+      curTrick = TRICK_NONE;
+      swagStartMs = now;
+      swagUntil = now + 2600;
+      startMelody(MEL_SWAG, 5);
+      return;
     }
+    if (curTrick == TRICK_LASER)  startSweep(2100, 320, 12, 15);
+    if (curTrick == TRICK_DROID)  startDroidChat(6);
   }
 
   if (curTrick == TRICK_WINK) {
     drawTopBar("WINK ;)", now);
-    drawHappyEye(40, 40); // winking eye
-    drawNormalEye(88, 39, 30, 28, false); // big open eye
+    drawHappyEye(40, 40);
+    drawNormalEye(88, 39, 30, 28, false);
     drawCuteMouth(64, 54, false);
     setRGB(0, 220, 255);
     return;
@@ -386,7 +697,7 @@ void renderIdleOrTrick(unsigned long now) {
 
   if (curTrick == TRICK_LOVE) {
     drawTopBar("LOVE U! <3", now);
-    int r = ((now / 260) % 2 == 0) ? 7 : 6; // heartbeat pulse!
+    int r = ((now / 260) % 2 == 0) ? 7 : 6;
     drawBigHeart(40, 40, r);
     drawBigHeart(88, 40, r);
     drawBlushCheeks();
@@ -396,7 +707,7 @@ void renderIdleOrTrick(unsigned long now) {
   }
 
   if (curTrick == TRICK_CURIOUS) {
-    drawTopBar("CURIOUS...", now);
+    drawTopBar("SCANNING...", now);
     int scanX = (int)(sin((now - trickStartMs) * 0.006) * 7.0);
     display.fillRoundRect(40 - 15 + scanX, 33, 30, 12, 4, SSD1306_WHITE);
     display.fillRoundRect(88 - 15 + scanX, 33, 30, 12, 4, SSD1306_WHITE);
@@ -423,7 +734,7 @@ void renderIdleOrTrick(unsigned long now) {
   if (curTrick == TRICK_YAWN) {
     drawTopBar("*YAWN*..", now);
     unsigned long el = now - trickStartMs;
-    int mouthR = (el < 1250) ? (2 + (el * 6) / 1250) : (8 - ((el - 1250) * 6) / 1250);
+    int mouthR = (el < 1150) ? (2 + (el * 6) / 1150) : (8 - ((el - 1150) * 6) / 1150);
     if (mouthR < 2) mouthR = 2;
     drawSleepEye(40, 38);
     drawSleepEye(88, 38);
@@ -432,11 +743,53 @@ void renderIdleOrTrick(unsigned long now) {
     return;
   }
 
+  if (curTrick == TRICK_LASER) {
+    drawTopBar("PEW PEW!!", now);
+    int sweepX = (int)(sin((now - trickStartMs) * 0.014) * 20.0);
+    drawNormalEye(40, 34, 24, 14, false);
+    drawNormalEye(88, 34, 24, 14, false);
+    // Laser beams shooting downward!
+    for (int t = -1; t <= 1; t++) {
+      display.drawLine(40 + t, 40, 40 + sweepX + t, 63, SSD1306_WHITE);
+      display.drawLine(88 + t, 40, 88 + sweepX + t, 63, SSD1306_WHITE);
+    }
+    setRGB(255, 20, 0);
+    return;
+  }
+
+  if (curTrick == TRICK_DROID) {
+    drawTopBar("BEEP BOOP!", now);
+    int talk = ((now / 70) % 2);
+    drawNormalEye(40, 37, 26, 26, false);
+    drawNormalEye(88, 37, 26, 26, false);
+    if (talk) {
+      display.fillRoundRect(50, 52, 28, 7, 3, SSD1306_WHITE);
+    } else {
+      display.fillRoundRect(54, 54, 20, 4, 2, SSD1306_WHITE);
+    }
+    setRainbowRGB((now / 4) & 255, 220);
+    return;
+  }
+
+  // Hungry puppy face if hunger drops low!
+  if (hunger < 25.0f) {
+    drawTopBar("FEED ME! :(", now);
+    int shake = ((now / 200) % 2) ? 1 : 0;
+    drawSadPuppyEye(40 + shake, 39, true);
+    drawSadPuppyEye(88 + shake, 39, false);
+    display.drawLine(58, 56, 64, 53, SSD1306_WHITE);
+    display.drawLine(64, 53, 70, 56, SSD1306_WHITE);
+    setRGB(255, 90, 0); // Warm hungry orange
+    return;
+  }
+
   // Default smooth idle looking + natural double-blinking
-  drawTopBar("ROBO PET", now);
+  char titleBuf[18];
+  snprintf(titleBuf, sizeof(titleBuf), "ROBO PET L%d", petLevel);
+  drawTopBar(titleBuf, now);
 
   if (now >= nextLookMs) {
-    nextLookMs = now + random(1600, 3400);
+    nextLookMs = now + random(1500, 3200);
     int r = random(0, 5);
     if (r == 0)      { targetLookX = -7; targetLookY = 0; }
     else if (r == 1) { targetLookX =  7; targetLookY = 0; }
@@ -445,11 +798,9 @@ void renderIdleOrTrick(unsigned long now) {
     else             { targetLookX =  0; targetLookY =  0; }
   }
 
-  // Smooth exponential easing
   curLookX += (targetLookX - curLookX) * 0.24f;
   curLookY += (targetLookY - curLookY) * 0.24f;
 
-  // Blinking logic (occasional natural double-blink!)
   bool blinking = (now < blinkEndMs);
   if (!blinking && now >= nextBlinkMs) {
     blinkEndMs = now + 130;
@@ -458,24 +809,318 @@ void renderIdleOrTrick(unsigned long now) {
       nextBlinkMs = now + 260;
     } else {
       if (random(0, 4) == 0) doubleBlinkPending = 1;
-      nextBlinkMs = now + random(2400, 4600);
+      nextBlinkMs = now + random(2400, 4500);
     }
   }
 
-  // Subtle perspective sizing when glancing sideways
   int wL = 28 - (curLookX < -2 ? 3 : 0);
   int wR = 28 - (curLookX >  2 ? 3 : 0);
-  int h  = 26 + (int)(sin(now * 0.003) * 1.5); // subtle breathing height!
+  int h  = 26 + (int)(sin(now * 0.003) * 1.5);
 
   drawNormalEye(40 + (int)curLookX, 39 + (int)curLookY, wL, h, blinking);
   drawNormalEye(88 + (int)curLookX, 39 + (int)curLookY, wR, h, blinking);
   setRGB(0, 180, 255);
 }
 
+// -------- MODE 2: CYBER MATRIX + SPECTRUM DESK SHOW --------
+void renderMatrixMode(unsigned long now) {
+  setRainbowRGB((now / 15) & 255, 190);
+  if (!oledReady) return;
+
+  // Top bar in yellow zone
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(3, 4);
+  display.print("CYBER MATRIX");
+  display.setCursor(82, 4);
+  display.print("WAVE=PING");
+  display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
+
+  // Digital rain columns
+  for (int c = 0; c < MATRIX_COLS; c++) {
+    matrixY[c] += matrixSpeed[c];
+    if (matrixY[c] - matrixLen[c] * 6 > 64) {
+      matrixY[c] = 16;
+      matrixSpeed[c] = random(1, 4);
+      matrixLen[c] = random(3, 7);
+    }
+    int cx = 2 + c * 6;
+    for (int k = 0; k < matrixLen[c]; k++) {
+      int py = matrixY[c] - k * 5;
+      if (py >= 17 && py <= 61) {
+        if (k == 0) {
+          display.fillRect(cx, py, 3, 4, SSD1306_WHITE);
+        } else {
+          display.drawPixel(cx + 1, py + 1, SSD1306_WHITE);
+          if (k < 3) display.drawPixel(cx + 1, py + 3, SSD1306_WHITE);
+        }
+      }
+    }
+  }
+
+  // Mini cyber equalizer bars at bottom-left
+  for (int b = 0; b < 8; b++) {
+    int bh = 4 + (int)((sin(now * 0.012 + b * 0.9) + 1.0) * 6.0);
+    display.fillRect(4 + b * 4, 63 - bh, 2, bh, SSD1306_WHITE);
+  }
+
+  // Expanding IR shockwave ripple!
+  if (shockActive) {
+    unsigned long el = now - shockStartMs;
+    int r = (int)(el / 10);
+    if (r > 70) {
+      shockActive = false;
+    } else {
+      display.drawCircle(64, 39, r, SSD1306_WHITE);
+      if (r > 6) display.drawCircle(64, 39, r - 6, SSD1306_WHITE);
+      setRGB(255, 255, 255);
+    }
+  }
+}
+
+// -------- MODE 3: ROBO DODGER MINI ARCADE GAME --------
+void renderGameMode(unsigned long now) {
+  // Top HUD
+  if (oledReady) {
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(3, 3);
+    display.print("SCORE:");
+    display.print(gameScore);
+    display.setCursor(74, 3);
+    display.print("BEST:");
+    display.print(highScore);
+    display.drawLine(0, 13, 127, 13, SSD1306_WHITE);
+  }
+
+  if (gameOver) {
+    setRGB(255, 0, 0);
+    if (!oledReady) return;
+    display.fillRoundRect(16, 18, 96, 40, 5, SSD1306_BLACK);
+    display.drawRoundRect(16, 18, 96, 40, 5, SSD1306_WHITE);
+    display.setCursor(34, 23);
+    display.print(newBest ? "NEW BEST!!" : "GAME OVER!");
+    display.setCursor(26, 35);
+    display.print("Score: ");
+    display.print(gameScore);
+    display.setCursor(22, 47);
+    display.print("Tap/Wave=Retry");
+    return;
+  }
+
+  // Physics update
+  if (!playerOnGround) {
+    playerY += playerVy;
+    playerVy += 0.42f;
+    if (playerY >= 48.0f) {
+      playerY = 48.0f;
+      playerVy = 0.0f;
+      playerOnGround = true;
+    }
+  }
+
+  float speed = 2.5f + min(3.2f, gameScore * 0.12f);
+
+  // Spawn obstacles
+  if (now >= nextSpawnMs) {
+    for (int i = 0; i < MAX_OBS; i++) {
+      if (!obs[i].active) {
+        obs[i] = {128.0f, (int)random(0, 3), false, true};
+        nextSpawnMs = now + random(850, 1550) - min(400, gameScore * 12);
+        break;
+      }
+    }
+  }
+
+  // Move obstacles & check collisions
+  int px = 16, py = (int)playerY;
+  for (int i = 0; i < MAX_OBS; i++) {
+    if (!obs[i].active) continue;
+    obs[i].x -= speed;
+
+    int ox = (int)obs[i].x;
+    int oy = (obs[i].type == 2) ? 35 : (obs[i].type == 1 ? 45 : 50);
+    int ow = (obs[i].type == 2) ? 10 : 7;
+    int oh = (obs[i].type == 2) ? 6  : (60 - oy);
+
+    // Hitbox check (slightly forgiving for fun!)
+    if (px + 10 > ox + 1 && px + 2 < ox + ow - 1 &&
+        py + 11 > oy + 1 && py + 1 < oy + oh - 1) {
+      gameOver = true;
+      gameOverMs = now;
+      if (gameScore > highScore) {
+        highScore = gameScore;
+        newBest = true;
+        prefsDirty = true;
+      }
+      startMelody(MEL_GAMEOVER, 4);
+    }
+
+    if (!obs[i].passed && ox + ow < px) {
+      obs[i].passed = true;
+      gameScore++;
+      gameFlashGreenUntil = now + 160;
+      startSweep(1100, 1700, 3, 18);
+    }
+    if (obs[i].x < -15) obs[i].active = false;
+  }
+
+  if (now < gameFlashGreenUntil) setRGB(0, 255, 60);
+  else setRGB(0, 110, 255);
+
+  if (!oledReady) return;
+
+  // Scrolling ground & background stars
+  display.drawLine(0, 60, 127, 60, SSD1306_WHITE);
+  int scroll = (int)(now / 35) % 16;
+  for (int gx = -scroll; gx < 128; gx += 16) {
+    display.drawLine(gx, 62, gx + 6, 62, SSD1306_WHITE);
+  }
+  for (int s = 0; s < 5; s++) {
+    int sx = 127 - (((now / 45) + s * 29) % 128);
+    int sy = 16 + s * 7;
+    display.drawPixel(sx, sy, SSD1306_WHITE);
+  }
+
+  // Draw obstacles
+  for (int i = 0; i < MAX_OBS; i++) {
+    if (!obs[i].active) continue;
+    int ox = (int)obs[i].x;
+    if (obs[i].type == 2) {
+      // Flying UFO drone
+      display.fillRoundRect(ox, 36, 10, 5, 2, SSD1306_WHITE);
+      display.fillRect(ox + 3, 34, 4, 2, SSD1306_WHITE);
+    } else {
+      int oy = (obs[i].type == 1) ? 45 : 50;
+      display.fillTriangle(ox, 60, ox + 3, oy, ox + 7, 60, SSD1306_WHITE);
+    }
+  }
+
+  // Draw cute mini Robo Runner at (px, py)
+  display.fillRoundRect(px, py, 12, 10, 2, SSD1306_WHITE);
+  display.fillRect(px + 3, py + 3, 2, 3, SSD1306_BLACK);
+  display.fillRect(px + 8, py + 3, 2, 3, SSD1306_BLACK);
+  if (playerOnGround) {
+    bool leg = ((now / 90) % 2) == 0;
+    display.drawLine(px + 3, py + 10, px + (leg ? 2 : 5), py + 12, SSD1306_WHITE);
+    display.drawLine(px + 9, py + 10, px + (leg ? 10 : 7), py + 12, SSD1306_WHITE);
+  }
+}
+
+// -------- MODE 4: PET STATUS & GUIDE SCREEN --------
+void renderStatsMode(unsigned long now) {
+  setRGB(120, 40, 255);
+  if (!oledReady) return;
+  drawTopBar("PET STATUS", now);
+
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(4, 19);
+  display.print("LV:"); display.print(petLevel);
+  display.print("  BEST:"); display.print(highScore);
+
+  // Hunger bar
+  display.setCursor(4, 31);
+  display.print("FOOD");
+  display.drawRect(34, 31, 88, 7, SSD1306_WHITE);
+  display.fillRect(36, 33, (int)((hunger / 100.0f) * 84.0f), 3, SSD1306_WHITE);
+
+  // Energy bar
+  display.setCursor(4, 42);
+  display.print("ENGY");
+  display.drawRect(34, 42, 88, 7, SSD1306_WHITE);
+  display.fillRect(36, 44, (int)((energy / 100.0f) * 84.0f), 3, SSD1306_WHITE);
+
+  display.setCursor(4, 54);
+  display.print("Hold Btn = Next Mode");
+}
+
+// -------- BUTTON & SENSOR HANDLERS --------
+void switchMode(unsigned long now) {
+  currentMode = (AppMode)((currentMode + 1) % MODE_COUNT);
+  modeBannerUntil = now + 1100;
+  curTrick = TRICK_NONE;
+  isPurring = false;
+  if (currentMode == MODE_GAME) resetGame();
+  startSweep(650, 1400, 6, 14);
+}
+
+void handleSingleTap(unsigned long now) {
+  if (currentMode == MODE_PET) {
+    grantLove(2);
+    hunger = min(100.0f, hunger + 28.0f);
+    heartPulseUntil = now + 450;
+    curTrick = TRICK_NONE;
+    if (loveCount % 5 == 0) {
+      partyUntil = now + 2600;
+      resetStars();
+      startMelody(MEL_PARTY, 6);
+    } else {
+      treatStartMs = now;
+      treatUntil = now + 1800;
+      startMelody(MEL_TREAT, 4);
+    }
+  } else if (currentMode == MODE_MATRIX) {
+    shockActive = true;
+    shockStartMs = now;
+    startSweep(1500, 350, 10, 15);
+  } else if (currentMode == MODE_STATS) {
+    startDroidChat(5);
+  }
+}
+
+void handleDoubleTap(unsigned long now) {
+  if (currentMode == MODE_PET) {
+    curTrick = TRICK_NONE;
+    triggerNextSwagOrTrick();
+  } else {
+    handleSingleTap(now);
+  }
+}
+
+void updateButton(unsigned long now) {
+  bool down = (digitalRead(BTN_PIN) == LOW);
+
+  if (down && !btnWasDown) {
+    if (now - btnDownMs > 30) { // debounce press
+      btnWasDown = true;
+      btnDownMs = now;
+      btnLongHandled = false;
+      if (currentMode == MODE_GAME && now >= modeBannerUntil) {
+        triggerJump();
+      }
+    }
+  } else if (down && btnWasDown) {
+    if (!btnLongHandled && (now - btnDownMs >= 650)) {
+      btnLongHandled = true;
+      pendingSingleTap = false;
+      switchMode(now);
+    }
+  } else if (!down && btnWasDown) {
+    btnWasDown = false;
+    if (!btnLongHandled && (now - btnDownMs >= 30)) {
+      if (currentMode != MODE_GAME) {
+        if (pendingSingleTap && (now - lastTapUpMs <= 250)) {
+          pendingSingleTap = false;
+          handleDoubleTap(now);
+        } else {
+          pendingSingleTap = true;
+          lastTapUpMs = now;
+        }
+      }
+    }
+  }
+
+  if (pendingSingleTap && (now - lastTapUpMs > 250)) {
+    pendingSingleTap = false;
+    handleSingleTap(now);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== ESP32 Animated Desk Pet (Enhanced Animations) ===");
+  Serial.println("\n=== ESP32 Animated Desk Pet PRO ===");
 
   pinMode(IR_PIN, INPUT);
   pinMode(LDR_PIN, INPUT);
@@ -484,43 +1129,65 @@ void setup() {
   ledcAttach(BUZZER_PIN, 2000, 8);
   ledcWriteTone(BUZZER_PIN, 0);
 
+  // Load saved stats from flash
+  prefs.begin("deskpet", false);
+  loveCount = prefs.getInt("love", 0);
+  highScore = prefs.getInt("best", 0);
+  petLevel  = prefs.getInt("lvl", 1);
+  petXP     = prefs.getInt("xp", 0);
+
+  // Init Matrix rain
+  for (int c = 0; c < MATRIX_COLS; c++) {
+    matrixY[c] = random(16, 60);
+    matrixSpeed[c] = random(1, 4);
+    matrixLen[c] = random(3, 7);
+  }
+
   Wire.begin(21, 22);
   Wire.setClock(400000);
   uint8_t oledAddr = detectOledAddress();
   if (oledAddr != 0 && display.begin(SSD1306_SWITCHCAPVCC, oledAddr)) {
     oledReady = true;
-    Serial.print("OLED READY at address 0x");
+    Serial.print("OLED READY at 0x");
     Serial.println(oledAddr, HEX);
   } else {
-    Serial.println("WARNING: OLED not detected on SDA=D21, SCL=D22 (checked 0x3C & 0x3D).");
-    for (int i = 0; i < 3; i++) {
-      setRGB(255, 0, 0);
-      delay(200);
-      setRGB(0, 0, 0);
-      delay(200);
-    }
+    Serial.println("WARNING: OLED not detected on SDA=D21, SCL=D22.");
   }
 
   setRGB(0, 180, 255);
   startMelody(MEL_WAKE, 3);
   renderBootIntro();
+  lastStatTickMs = millis();
+  lastSaveMs = millis();
 }
 
 void loop() {
   unsigned long now = millis();
-  updateMelody(now);
+  updateSound(now);
+  updateButton(now);
 
-  // 1. Check 3-pin LDR module (must stay dark/light for 250ms to switch)
+  // 1. Slowly update Hunger & Energy every second
+  if (now - lastStatTickMs >= 1000) {
+    lastStatTickMs = now;
+    if (isSleeping) {
+      energy = min(100.0f, energy + 2.5f);
+    } else {
+      hunger = max(0.0f, hunger - 0.35f);
+      energy = max(10.0f, energy - 0.15f);
+    }
+  }
+
+  // 2. Check 3-pin LDR module (Skip sleeping while playing Arcade Game!)
   bool darkNow = (digitalRead(LDR_PIN) == LDR_DARK_STATE);
   if (darkNow != lastDarkSample) {
     lastDarkSample = darkNow;
     darkChangeMs = now;
   }
-  if (now - darkChangeMs > 250) {
+  if (currentMode != MODE_GAME && now - darkChangeMs > 250) {
     if (!isSleeping && darkNow) {
       isSleeping = true;
       curTrick = TRICK_NONE;
-      startMelody(MEL_SLEEP, 2);
+      startMelody(MEL_SLEEP, 3);
     } else if (isSleeping && !darkNow) {
       isSleeping = false;
       wakeUntil = now + 1100;
@@ -528,63 +1195,94 @@ void loop() {
     }
   }
 
-  // 2. Check Push Button (Give a Treat!)
-  if (digitalRead(BTN_PIN) == LOW && now - lastBtnMs > 300) {
-    lastBtnMs = now;
-    loveCount++;
-    heartPulseUntil = now + 450;
-    curTrick = TRICK_NONE;
-    if (loveCount % 5 == 0) {
-      partyUntil = now + 2600;
-      startMelody(MEL_PARTY, 6);
-    } else {
-      treatStartMs = now;
-      treatUntil = now + 1750;
-      startMelody(MEL_TREAT, 4);
+  // 3. Check IR Sensor (Wave OR Hold for Purr Cuddle!)
+  bool irNow = (digitalRead(IR_PIN) == IR_DETECTED);
+  if (irNow && !irWasActive) {
+    irWasActive = true;
+    irActiveSince = now;
+    if (currentMode == MODE_GAME && now >= modeBannerUntil) {
+      triggerJump();
+    } else if (currentMode == MODE_MATRIX) {
+      shockActive = true;
+      shockStartMs = now;
+      startSweep(1500, 350, 10, 15);
+    } else if (currentMode == MODE_PET && now - lastPetMs > 1600) {
+      lastPetMs = now;
+      grantLove(1);
+      energy = min(100.0f, energy + 5.0f);
+      heartPulseUntil = now + 450;
+      curTrick = TRICK_NONE;
+      if (loveCount % 5 == 0) {
+        partyUntil = now + 2600;
+        resetStars();
+        startMelody(MEL_PARTY, 6);
+      } else {
+        happyUntil = now + 1900;
+        startDroidChat(5);
+      }
     }
+  } else if (irNow && irWasActive) {
+    if (currentMode == MODE_PET && !isSleeping && (now - irActiveSince > 900)) {
+      if (!isPurring) {
+        isPurring = true;
+        purrStartMs = now;
+      }
+      if (sndKind == SND_NONE) {
+        startSweep(140, 220, 6, 20); // Gentle purr rumble!
+      }
+    }
+  } else if (!irNow && irWasActive) {
+    irWasActive = false;
+    isPurring = false;
   }
 
-  // 3. Check IR Sensor (Petting!)
-  if (digitalRead(IR_PIN) == IR_DETECTED && now - lastPetMs > 1800) {
-    lastPetMs = now;
-    loveCount++;
-    heartPulseUntil = now + 450;
-    curTrick = TRICK_NONE;
-    if (loveCount % 5 == 0) {
-      partyUntil = now + 2600;
-      startMelody(MEL_PARTY, 6);
-    } else {
-      happyUntil = now + 1900;
-      startMelody(MEL_HAPPY, 3);
-    }
-  }
+  saveProgressIfNeeded(now);
 
-  // 4. Print live status to Serial Monitor (115200 baud)
+  // 4. Print live status every second
   if (now - lastPrintMs > 1000) {
     lastPrintMs = now;
     Serial.print("OLED: ");       Serial.print(oledReady ? "OK" : "NOT_FOUND");
     Serial.print(" | LDR(DO): "); Serial.print(digitalRead(LDR_PIN));
     Serial.print(" | IR: ");      Serial.print(digitalRead(IR_PIN));
-    Serial.print(" | BTN: ");     Serial.println(digitalRead(BTN_PIN));
+    Serial.print(" | BTN: ");     Serial.print(digitalRead(BTN_PIN));
+    Serial.print(" | Mode: ");    Serial.println((int)currentMode);
   }
 
-  // 5. Render current animation frame at ~50 FPS
+  // 5. Render current frame
   if (oledReady) display.clearDisplay();
 
-  if (now < partyUntil) {
-    renderPartyScene(now);
-  } else if (now < treatUntil) {
-    renderTreatScene(now);
-  } else if (now < happyUntil) {
-    renderHappyScene(now);
-  } else if (now < wakeUntil) {
-    renderWakeScene(now);
-  } else if (isSleeping) {
-    renderSleepScene(now);
-  } else if (oledReady) {
-    renderIdleOrTrick(now);
+  if (now < modeBannerUntil) {
+    renderModeBanner(now);
+  } else if (currentMode == MODE_MATRIX) {
+    if (isSleeping) renderSleepScene(now);
+    else renderMatrixMode(now);
+  } else if (currentMode == MODE_GAME) {
+    renderGameMode(now);
+  } else if (currentMode == MODE_STATS) {
+    renderStatsMode(now);
   } else {
-    setRGB(0, 180, 255);
+    // MODE_PET priority order
+    if (now < levelUpUntil) {
+      renderLevelUpScene(now);
+    } else if (now < partyUntil) {
+      renderPartyScene(now);
+    } else if (now < swagUntil) {
+      renderSwagScene(now);
+    } else if (now < treatUntil) {
+      renderTreatScene(now);
+    } else if (isPurring) {
+      renderPurrScene(now);
+    } else if (now < happyUntil) {
+      renderHappyScene(now);
+    } else if (now < wakeUntil) {
+      renderWakeScene(now);
+    } else if (isSleeping) {
+      renderSleepScene(now);
+    } else if (oledReady) {
+      renderIdleOrTrick(now);
+    } else {
+      setRGB(0, 180, 255);
+    }
   }
 
   if (oledReady) display.display();
