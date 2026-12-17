@@ -41,6 +41,7 @@ unsigned long lastSaveMs = 0;
 enum AppMode {
   MODE_PET = 0,
   MODE_SCANNER,
+  MODE_LDRLAB,
   MODE_MATRIX,
   MODE_GAME,
   MODE_CLOCK,
@@ -327,6 +328,19 @@ const int SCOPE_LEN = 120;
 uint8_t scopeHist[SCOPE_LEN];
 float scanAngle = 0.0f;
 
+// -------- LDR LIGHT LAB STATE --------
+int ldrSubMode = 0;               // 0 = Sun/Moon, 1 = Light Scope + BPM, 2 = Smart Desk Lamp
+int ldrLampColor = 0;             // 0 = WARM, 1 = GOLD, 2 = CYAN, 3 = RAINBOW
+bool ldrMute = false;
+int ldrFlips = 0;
+int ldrBpm = 0;
+bool ldrPrevDark = false;
+bool ldrInit = false;
+unsigned long ldrStateStartMs = 0;
+unsigned long ldrLastDurMs = 0;
+unsigned long ldrLastDarkEdgeMs = 0;
+uint8_t ldrScopeHist[SCOPE_LEN];
+
 // -------- STARFIELD PARTICLES --------
 struct Star { float x, y, vx, vy; };
 const int NUM_STARS = 18;
@@ -569,10 +583,11 @@ void renderModeBanner(unsigned long now) {
   display.setCursor(20, 36);
   if (currentMode == MODE_PET)     display.print("1. ROBO PET");
   if (currentMode == MODE_SCANNER) display.print("2. IR SCANNER");
-  if (currentMode == MODE_MATRIX)  display.print("3. CYBER MATRIX");
-  if (currentMode == MODE_GAME)    display.print("4. ROBO DODGER!");
-  if (currentMode == MODE_CLOCK)   display.print("5. ROBO CLOCK");
-  if (currentMode == MODE_STATS)   display.print("6. PET STATUS");
+  if (currentMode == MODE_LDRLAB)  display.print("3. LDR LIGHT LAB");
+  if (currentMode == MODE_MATRIX)  display.print("4. CYBER MATRIX");
+  if (currentMode == MODE_GAME)    display.print("5. ROBO DODGER!");
+  if (currentMode == MODE_CLOCK)   display.print("6. ROBO CLOCK");
+  if (currentMode == MODE_STATS)   display.print("7. PET STATUS");
 }
 
 void renderLevelUpScene(unsigned long now) {
@@ -1030,7 +1045,162 @@ void renderScannerMode(unsigned long now) {
   }
 }
 
-// -------- MODE 3: CYBER MATRIX + SPECTRUM DESK SHOW --------
+// -------- MODE 3: LDR LIGHT LAB (SUN/MOON + LIGHT SCOPE + SMART LAMP) --------
+void renderLdrLabMode(unsigned long now) {
+  int rawLdr = digitalRead(LDR_PIN);
+  bool isDark = (rawLdr == LDR_DARK_STATE);
+  bool isBright = !isDark;
+
+  // Shift light waveform history every frame (1 = Bright, 0 = Dark)
+  for (int i = 0; i < SCOPE_LEN - 1; i++) {
+    ldrScopeHist[i] = ldrScopeHist[i + 1];
+  }
+  ldrScopeHist[SCOPE_LEN - 1] = isBright ? 1 : 0;
+
+  // RGB feedback
+  if (ldrSubMode == 2) {
+    // SMART AUTO DESK LAMP: full brightness when dark, off when bright!
+    if (isDark) {
+      if (ldrLampColor == 0)      setRGB(255, 210, 145); // Cozy warm white
+      else if (ldrLampColor == 1) setRGB(255, 130, 0);   // Sunset gold
+      else if (ldrLampColor == 2) setRGB(0, 220, 255);   // Neon cyan
+      else                        setRainbowRGB((now / 16) & 255, 255);
+    } else {
+      setRGB(0, 0, 0); // Room is bright -> Lamp off
+    }
+  } else {
+    if (isBright) setRGB(255, 175, 20);  // Sunlight gold
+    else          setRGB(15, 25, 170);   // Moonlit indigo
+  }
+
+  if (!oledReady) return;
+
+  // Top yellow bar
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(3, 4);
+  if (ldrSubMode == 0)      display.print("LIGHT SUN");
+  else if (ldrSubMode == 1) display.print("LIGHT SCOPE");
+  else                      display.print("SMART LAMP");
+
+  display.setCursor(74, 4);
+  display.print("D34:");
+  display.print(rawLdr);
+  if (ldrSubMode == 2) {
+    const char* cNames[] = {" WRM", " GLD", " CYN", " RNB"};
+    display.print(cNames[ldrLampColor]);
+  } else {
+    display.print(ldrMute ? " M" : " S");
+  }
+  display.drawLine(0, 15, 127, 15, SSD1306_WHITE);
+
+  if (ldrSubMode == 0) {
+    // VIEW 1: Animated Sun / Moon + Light Telemetry
+    const int cx = 27, cy = 39;
+    if (isBright) {
+      // Spinning 8-ray Sun
+      display.fillCircle(cx, cy, 8, SSD1306_WHITE);
+      float rot = now * 0.0025f;
+      for (int i = 0; i < 8; i++) {
+        float a = rot + i * 0.7854f;
+        display.drawLine(cx + (int)(cos(a) * 11), cy + (int)(sin(a) * 11),
+                         cx + (int)(cos(a) * 17), cy + (int)(sin(a) * 17), SSD1306_WHITE);
+      }
+    } else {
+      // Crescent Moon + Twinkling Stars
+      display.fillCircle(cx, cy, 12, SSD1306_WHITE);
+      display.fillCircle(cx + 5, cy - 3, 10, SSD1306_BLACK);
+      if ((now / 300) % 2 == 0) display.drawPixel(10, 24, SSD1306_WHITE);
+      else display.drawPixel(45, 25, SSD1306_WHITE);
+      display.drawPixel(13, 52, SSD1306_WHITE);
+      display.drawPixel(42, 54, SSD1306_WHITE);
+    }
+
+    display.setCursor(52, 19);
+    display.print(isBright ? "SKY: BRIGHT!" : "SKY: DARK!");
+
+    display.setCursor(52, 30);
+    display.print("PIN: ");
+    display.print(rawLdr ? "HIGH(1)" : "LOW(0)");
+
+    float secNow = (now - ldrStateStartMs) / 1000.0f;
+    display.setCursor(52, 41);
+    display.print(isBright ? "DAY: " : "DRK: ");
+    display.print(secNow, 1);
+    display.print("s");
+
+    display.setCursor(52, 52);
+    display.print("FLIPS:");
+    display.print(ldrFlips);
+    display.print(" >");
+  }
+  else if (ldrSubMode == 1) {
+    // VIEW 2: Real-Time Light/Shadow Oscilloscope + Pulse & BPM
+    const int yBright = 23;
+    const int yDark   = 45;
+    display.drawLine(4, yBright, 6, yBright, SSD1306_WHITE);
+    display.drawLine(4, yDark, 6, yDark, SSD1306_WHITE);
+
+    for (int i = 1; i < SCOPE_LEN; i++) {
+      int x0 = 4 + (i - 1);
+      int x1 = 4 + i;
+      int y0 = ldrScopeHist[i - 1] ? yBright : yDark;
+      int y1 = ldrScopeHist[i] ? yBright : yDark;
+      display.drawLine(x0, y0, x1, y0, SSD1306_WHITE);
+      if (y0 != y1) display.drawLine(x1, y0, x1, y1, SSD1306_WHITE);
+    }
+
+    display.setCursor(4, 53);
+    if (ldrLastDurMs >= 1000) {
+      display.print("LAST:"); display.print(ldrLastDurMs / 1000.0f, 1); display.print("s");
+    } else {
+      display.print("LAST:"); display.print(ldrLastDurMs); display.print("ms");
+    }
+    display.setCursor(74, 53);
+    if (ldrBpm > 0) {
+      display.print("BPM:"); display.print(ldrBpm);
+    } else {
+      display.print("FLIPS:"); display.print(ldrFlips);
+    }
+  }
+  else {
+    // VIEW 3: Smart Auto Desk Night-Lamp
+    // Draw cute desk lamp on left
+    display.fillRect(10, 56, 26, 4, SSD1306_WHITE);               // base
+    display.drawLine(22, 56, 16, 36, SSD1306_WHITE);              // lower arm
+    display.drawLine(16, 36, 30, 24, SSD1306_WHITE);              // upper arm
+    display.fillTriangle(24, 32, 36, 21, 44, 32, SSD1306_WHITE);  // shade
+    if (isDark) {
+      // Animated light beams radiating downward!
+      int flick = ((now / 150) % 2);
+      display.drawLine(28, 35, 22, 51 + flick, SSD1306_WHITE);
+      display.drawLine(34, 35, 34, 53 - flick, SSD1306_WHITE);
+      display.drawLine(40, 35, 46, 51 + flick, SSD1306_WHITE);
+    }
+
+    if (isDark) {
+      display.fillRoundRect(54, 19, 68, 15, 3, SSD1306_WHITE);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(62, 23);
+      display.print("LAMP: ON!");
+      display.setTextColor(SSD1306_WHITE);
+    } else {
+      display.drawRoundRect(54, 19, 68, 15, 3, SSD1306_WHITE);
+      display.setCursor(62, 23);
+      display.print("STANDBY");
+    }
+
+    display.setCursor(54, 39);
+    display.print("MODE: ");
+    const char* fullNames[] = {"WARM", "GOLD", "CYAN", "RNBW"};
+    display.print(fullNames[ldrLampColor]);
+
+    display.setCursor(54, 51);
+    display.print("2xTap=Color");
+  }
+}
+
+// -------- MODE 4: CYBER MATRIX + SPECTRUM DESK SHOW --------
 void renderMatrixMode(unsigned long now) {
   setRainbowRGB((now / 15) & 255, 190);
   if (!oledReady) return;
@@ -1384,6 +1554,10 @@ void switchMode(unsigned long now) {
     isSleeping = false;
     scanAlarmActive = false;
   }
+  if (currentMode == MODE_LDRLAB) {
+    isSleeping = false;
+    ldrInit = false;
+  }
   startSweep(650, 1400, 6, 14);
 }
 
@@ -1405,10 +1579,24 @@ void handleSingleTap(unsigned long now) {
   } else if (currentMode == MODE_SCANNER) {
     scanSubMode = (scanSubMode + 1) % 3;
     startSweep(800, 1250, 3, 12);
+  } else if (currentMode == MODE_LDRLAB) {
+    ldrSubMode = (ldrSubMode + 1) % 3;
+    startSweep(900, 1350, 3, 12);
   } else if (currentMode == MODE_MATRIX) {
     shockActive = true;
     shockStartMs = now;
     startSweep(1500, 350, 10, 15);
+  } else if (currentMode == MODE_LDRLAB) {
+    if (ldrSubMode == 2) {
+      ldrLampColor = (ldrLampColor + 1) % 4;
+      startMelody(MEL_WINK, 2);
+    } else {
+      ldrFlips = 0;
+      ldrBpm = 0;
+      ldrMute = !ldrMute;
+      stopSound();
+      if (!ldrMute) startMelody(MEL_WINK, 2);
+    }
   } else if (currentMode == MODE_CLOCK) {
     if (clockEditField == 1) {
       adjustClockStep(1, 0);
@@ -1439,6 +1627,17 @@ void handleDoubleTap(unsigned long now) {
       scanMute = !scanMute;
       stopSound();
       if (!scanMute) startMelody(MEL_WINK, 2);
+    }
+  } else if (currentMode == MODE_LDRLAB) {
+    if (ldrSubMode == 2) {
+      ldrLampColor = (ldrLampColor + 1) % 4;
+      startMelody(MEL_WINK, 2);
+    } else {
+      ldrFlips = 0;
+      ldrBpm = 0;
+      ldrMute = !ldrMute;
+      stopSound();
+      if (!ldrMute) startMelody(MEL_WINK, 2);
     }
   } else if (currentMode == MODE_CLOCK) {
     clockEditField = (clockEditField + 1) % 3;
@@ -1553,13 +1752,43 @@ void loop() {
     }
   }
 
-  // 2. Check 3-pin LDR module (Skip sleeping in Game Mode)
+  // 2. Check 3-pin LDR module
   bool darkNow = (digitalRead(LDR_PIN) == LDR_DARK_STATE);
+  if (currentMode == MODE_LDRLAB) {
+    if (!ldrInit) {
+      ldrInit = true;
+      ldrPrevDark = darkNow;
+      ldrStateStartMs = now;
+    } else if (darkNow != ldrPrevDark) {
+      ldrLastDurMs = now - ldrStateStartMs;
+      ldrStateStartMs = now;
+      ldrFlips++;
+      if (darkNow) {
+        if (ldrLastDarkEdgeMs > 0 && (now - ldrLastDarkEdgeMs) >= 120 && (now - ldrLastDarkEdgeMs) <= 4000) {
+          ldrBpm = (int)(60000UL / (now - ldrLastDarkEdgeMs));
+        }
+        ldrLastDarkEdgeMs = now;
+        if (!ldrMute) {
+          if (ldrSubMode == 2) startMelody(MEL_CHIME, 2);
+          else startSweep(1100, 1450, 2, 10);
+        }
+      } else {
+        if (!ldrMute) {
+          if (ldrSubMode == 2) startSweep(1400, 900, 2, 12);
+          else startSweep(1500, 1800, 2, 10);
+        }
+      }
+      ldrPrevDark = darkNow;
+    }
+    if (ldrBpm > 0 && (now - ldrLastDarkEdgeMs > 4500)) {
+      ldrBpm = 0;
+    }
+  }
   if (darkNow != lastDarkSample) {
     lastDarkSample = darkNow;
     darkChangeMs = now;
   }
-  if (currentMode != MODE_GAME && currentMode != MODE_SCANNER && now - darkChangeMs > 250) {
+  if (currentMode != MODE_GAME && currentMode != MODE_SCANNER && currentMode != MODE_LDRLAB && now - darkChangeMs > 250) {
     if (!isSleeping && darkNow) {
       isSleeping = true;
       curTrick = TRICK_NONE;
@@ -1593,6 +1822,14 @@ void loop() {
       shockActive = true;
       shockStartMs = now;
       startSweep(1500, 350, 10, 15);
+    } else if (currentMode == MODE_LDRLAB) {
+      if (ldrSubMode == 2) {
+        ldrLampColor = (ldrLampColor + 1) % 4;
+        startMelody(MEL_WINK, 2);
+      } else {
+        ldrMute = !ldrMute;
+        if (!ldrMute) startMelody(MEL_WINK, 2);
+      }
     } else if (currentMode == MODE_CLOCK) {
       // Wave hand in Clock Mode -> toggle 12H/24H + chime + brief nightlight flash!
       clockUse24H = !clockUse24H;
@@ -1650,6 +1887,8 @@ void loop() {
     renderModeBanner(now);
   } else if (currentMode == MODE_SCANNER) {
     renderScannerMode(now);
+  } else if (currentMode == MODE_LDRLAB) {
+    renderLdrLabMode(now);
   } else if (currentMode == MODE_MATRIX) {
     if (isSleeping) renderSleepScene(now);
     else renderMatrixMode(now);
